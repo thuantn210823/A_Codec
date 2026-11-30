@@ -27,3 +27,6 @@ docs/VibeVoice-main/
 
 # OS
 .DS_Store
+
+# Nested partial clone (BUTSpeechFIT/EEND_dataprep, has its own .git)
+EEND_dataprep/
