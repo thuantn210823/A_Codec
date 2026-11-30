@@ -1864,7 +1864,7 @@ if __name__ == "__main__":
     MODEL_PATH = "/home/voice/data/voice/voice-models/VibeVoice-ASR-7B"   # local VibeVoice-ASR-7B
     # tokenizer: taken from MODEL_PATH if it has tokenizer_config.json, else from QWEN_TOKENIZER
     # (a local Qwen2.5-7B folder, or the hub name "Qwen/Qwen2.5-7B" which downloads it)
-    QWEN_TOKENIZER = "Qwen/Qwen2.5-7B"
+    QWEN_TOKENIZER = "/home/voice/data/voice/voice-models/Qwen/Qwen2.5-7B"   # local Qwen2.5-7B
     CODEC_CKPT = "/kaggle/input/datasets/ngcthun/a-codec-ckpt/ActivityCodecBal-epoch19-vder4.3460.ckpt"
     AUDIO_ROOT = None                  # prefix for recording paths in the manifests (None = as-is)
     OUT_ROOT = Path("/kaggle/working/vvdiar_full")   # per-stage checkpoints / final weights, logs, align check
