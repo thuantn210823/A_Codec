@@ -1840,7 +1840,9 @@ def load_codec(ckpt_path: str, **codec_kwargs) -> ActivityRVQCodec:
 
 if __name__ == "__main__":
     # ---------------- config ----------------
-    MODEL_PATH = "microsoft/VibeVoice-ASR"
+    MODEL_PATH = "/home/voice/data/voice/voice-models/VibeVoice-ASR-7B"   # local VibeVoice-ASR-7B
+    # tokenizer: taken from MODEL_PATH if it has tokenizer_config.json, else from QWEN_TOKENIZER
+    # (a local Qwen2.5-7B folder, or the hub name "Qwen/Qwen2.5-7B" which downloads it)
     QWEN_TOKENIZER = "Qwen/Qwen2.5-7B"
     CODEC_CKPT = "/path/to/checkpoint_balanced/last.ckpt"     # activity-codec checkpoint
     AUDIO_ROOT = None                  # prefix for recording paths in the manifests (None = as-is)
@@ -1915,8 +1917,10 @@ if __name__ == "__main__":
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
 
-    from vibevoice.processor.vibevoice_asr_processor import VibeVoiceASRProcessor
-    processor = VibeVoiceASRProcessor.from_pretrained(MODEL_PATH, language_model_pretrained_name=QWEN_TOKENIZER)
+    from vibevoice.modular.modular_vibevoice_text_tokenizer import VibeVoiceASRTextTokenizerFast
+    tok_src = MODEL_PATH if (Path(MODEL_PATH) / "tokenizer_config.json").exists() else QWEN_TOKENIZER
+    print(f"tokenizer from: {tok_src}")
+    tokenizer = VibeVoiceASRTextTokenizerFast.from_pretrained(tok_src)
 
     codec = load_codec(CODEC_CKPT, max_speakers=MAX_SPEAKERS, latent_dim=LATENT_DIM,
                        n_q=N_Q, codebook_size=CODEBOOK_SIZE, n_down=N_DOWN)
@@ -1936,7 +1940,7 @@ if __name__ == "__main__":
                                     "(run stage 1 first, or set init_from / --init_from)")
         load_trainable(model, cfg["init_from"])
 
-    data = DiarData(processor.tokenizer, cfg["batch_size"], TRAIN_MANIFESTS, VAL_MANIFESTS,
+    data = DiarData(tokenizer, cfg["batch_size"], TRAIN_MANIFESTS, VAL_MANIFESTS,
                     stride=codec.stride, audio_root=AUDIO_ROOT, sample_rate=SAMPLE_RATE, fps=FPS,
                     max_chunk_duration=MAX_CHUNK_DURATION, max_speakers=MAX_SPEAKERS,
                     min_chunk_seconds=MIN_CHUNK_SECONDS, num_workers=NUM_WORKERS)
