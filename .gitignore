@@ -22,5 +22,8 @@ wandb/
 # Data
 data/
 
+# Vendored reference drop (264 MB: archive, demo media, voice .pt files)
+docs/VibeVoice-main/
+
 # OS
 .DS_Store
