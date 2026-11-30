@@ -1381,10 +1381,13 @@ class DiarData(L.LightningDataModule):
     def __init__(self, tokenizer, batch_size: int, train_manifests: Sequence[str],
                  val_manifests: Sequence[str], stride: int, audio_root: Optional[str] = None,
                  sample_rate: int = 16000, fps: int = 100, max_chunk_duration: float = 30.0,
-                 max_speakers: int = 4, min_chunk_seconds: float = 1.0, num_workers: int = 2):
+                 max_speakers: int = 4, min_chunk_seconds: float = 1.0, num_workers: int = 2,
+                 prefetch_factor: int = 4, val_num_workers: Optional[int] = None):
         super().__init__()
         self.batch_size = batch_size
         self.num_workers = num_workers
+        self.val_num_workers = num_workers if val_num_workers is None else val_num_workers
+        self.prefetch_factor = prefetch_factor
         common = dict(tokenizer=tokenizer, audio_root=audio_root, sample_rate=sample_rate, fps=fps,
                       max_chunk_duration=max_chunk_duration, max_speakers=max_speakers,
                       min_chunk_seconds=min_chunk_seconds)
@@ -1394,15 +1397,40 @@ class DiarData(L.LightningDataModule):
         print("val stats:", dict(self.val_dataset.stats))
         self.collate = partial(collate_diar, stride=stride, pad_id=self.train_dataset.prompt.eos_id)
 
+    def _loader(self, dataset, shuffle: bool, workers: int):
+        # persistent workers: no worker restart around every validation / epoch (stalls);
+        # deeper prefetch absorbs slow reads from long session files; 1 CPU thread per worker
+        extra = dict(persistent_workers=True, prefetch_factor=self.prefetch_factor,
+                     worker_init_fn=_worker_init) if workers > 0 else {}
+        return torch.utils.data.DataLoader(dataset, batch_size=self.batch_size, shuffle=shuffle,
+                                           num_workers=workers, collate_fn=self.collate,
+                                           pin_memory=torch.cuda.is_available(), **extra)
+
     def train_dataloader(self):
-        return torch.utils.data.DataLoader(self.train_dataset, batch_size=self.batch_size,
-                                           shuffle=True, num_workers=self.num_workers,
-                                           collate_fn=self.collate)
+        return self._loader(self.train_dataset, True, self.num_workers)
 
     def val_dataloader(self):
-        return torch.utils.data.DataLoader(self.val_dataset, batch_size=self.batch_size,
-                                           shuffle=False, num_workers=self.num_workers,
-                                           collate_fn=self.collate)
+        return self._loader(self.val_dataset, False, self.val_num_workers)
+
+
+def _worker_init(_worker_id: int) -> None:
+    """Avoid CPU oversubscription: each loader worker uses one intra-op thread."""
+    torch.set_num_threads(1)
+
+
+def benchmark_loader(loader, n_batches: int) -> None:
+    """Time n train batches without the model: shows whether data loading is the bottleneck."""
+    import time
+    times, t0 = [], time.perf_counter()
+    for i, _ in enumerate(loader):
+        t1 = time.perf_counter()
+        times.append(t1 - t0)
+        t0 = t1
+        if i + 1 >= n_batches:
+            break
+    w = np.array(times[1:] or times)        # drop the first batch (worker start-up)
+    print(f"[loader bench] {len(times)} batches: first {times[0]:.2f}s | mean {w.mean():.3f}s "
+          f"| p95 {np.percentile(w, 95):.3f}s | max {w.max():.3f}s per batch")
 
 
 def check_alignment(dataset: AudioActivityDataset, n: int = 4,
@@ -1875,7 +1903,9 @@ if __name__ == "__main__":
     MIN_CHUNK_SECONDS = 1.0
     FPS = 100
     MAX_SPEAKERS = 8
-    NUM_WORKERS = 8
+    NUM_WORKERS = 8                    # train loader workers (raise if the GPU waits for data)
+    VAL_NUM_WORKERS = 4
+    PREFETCH_FACTOR = 4                # batches buffered per worker
 
     # Activity codec (must match CODEC_CKPT)
     LATENT_DIM = 64
@@ -1899,6 +1929,8 @@ if __name__ == "__main__":
     DEVICES = "auto"                   # all visible GPUs
     DDP_FIND_UNUSED = False            # set True if DDP reports unused parameters
     QUICK = False                      # dry run: a few batches per stage
+    BENCH_LOADER = 0                   # >0: time this many train batches (no model) and exit
+    PROFILER = None                    # "simple": Lightning prints where time goes after fit
     SEED = 42
 
     # Stages: one per launch (--stage 1, then --stage 2)
@@ -1964,7 +1996,11 @@ if __name__ == "__main__":
     data = DiarData(tokenizer, cfg["batch_size"], TRAIN_MANIFESTS, VAL_MANIFESTS,
                     stride=codec.stride, audio_root=AUDIO_ROOT, sample_rate=SAMPLE_RATE, fps=FPS,
                     max_chunk_duration=MAX_CHUNK_DURATION, max_speakers=MAX_SPEAKERS,
-                    min_chunk_seconds=MIN_CHUNK_SECONDS, num_workers=NUM_WORKERS)
+                    min_chunk_seconds=MIN_CHUNK_SECONDS, num_workers=NUM_WORKERS,
+                    prefetch_factor=PREFETCH_FACTOR, val_num_workers=VAL_NUM_WORKERS)
+    if BENCH_LOADER:
+        benchmark_loader(data.train_dataloader(), BENCH_LOADER)
+        sys.exit(0)
     if args.stage == 1 and ALIGN_CHECK and int(os.environ.get("LOCAL_RANK", 0)) == 0:
         check_alignment(data.val_dataset, n=ALIGN_CHECK, out_dir=str(OUT_ROOT / "align_check"))
 
@@ -1989,6 +2025,7 @@ if __name__ == "__main__":
                         accumulate_grad_batches=cfg["accum"],
                         gradient_clip_val=1.0,
                         num_sanity_val_steps=0,
+                        profiler=PROFILER,
                         logger=logger)
     trainer.fit(model, data)
 
