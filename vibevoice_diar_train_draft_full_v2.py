@@ -36,7 +36,6 @@ Speed-ups vs. the previous version:
 import os
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")   # before CUDA init
 
-import logging
 import math
 import random
 from collections import defaultdict
@@ -59,31 +58,6 @@ from vector_quantize_pytorch import ResidualVQ
 # ============================================================
 # Difficulty & DER helpers
 # ============================================================
-BUCKET_NAMES = ("easy", "med", "hard")
-
-
-def activity_difficulty(x: torch.Tensor, fps: int):
-    """x: (B, S, T) binary -> (n_speakers, overlap_ratio, transitions_per_second), each (B,)."""
-    x = (x > 0.5).float()
-    n_spk = (x.sum(-1) > 0).sum(1)
-    count = x.sum(1)                                            # (B, T) active speakers per frame
-    speech = (count > 0).sum(-1).float()
-    overlap = (count >= 2).sum(-1).float()
-    overlap_ratio = overlap / speech.clamp(min=1.0)
-    transitions = (x[..., 1:] != x[..., :-1]).sum((1, 2)).float()
-    tps = transitions / (x.shape[-1] / fps)
-    return n_spk, overlap_ratio, tps
-
-
-def difficulty_bucket(x: torch.Tensor, fps: int) -> torch.Tensor:
-    """0 = easy (<=2 spk, overlap < 5%), 2 = hard (>=3 spk and (overlap >= 15% or >= 1 transition/s)), 1 = medium."""
-    n_spk, ovl, tps = activity_difficulty(x, fps)
-    bucket = torch.ones_like(n_spk)
-    bucket[(n_spk <= 2) & (ovl < 0.05)] = 0
-    bucket[(n_spk >= 3) & ((ovl >= 0.15) | (tps >= 1.0))] = 2
-    return bucket
-
-
 def frame_der_stats(pred: torch.Tensor, ref: torch.Tensor):
     """Frame-level diarization errors with rows already aligned (no collar).
 
@@ -107,23 +81,6 @@ def _order_rows_by_onset(activity: torch.Tensor) -> torch.Tensor:
                         torch.full((S,), T, dtype=torch.long))
     order = torch.argsort(onset, stable=True)
     return activity[order]
-
-
-# ============================================================
-# Curriculum stages
-# ============================================================
-def stage_at(stages: Sequence[dict], epoch: int):
-    """Return (stage, stage_index, density) for a global epoch (last stage repeats)."""
-    start = 0
-    for i, stage in enumerate(stages):
-        n = int(stage["epochs"])
-        if epoch < start + n or i == len(stages) - 1:
-            k = min(max(epoch - start, 0), n - 1)
-            d0, d1 = stage.get("density", (0.5, 0.5))
-            density = d0 if n <= 1 else d0 + (d1 - d0) * k / (n - 1)
-            return stage, i, float(density)
-        start += n
-    raise ValueError("STAGES is empty")
 
 
 # ============================================================
@@ -209,8 +166,8 @@ class MT_AMI_Activity_Dataset(torch.utils.data.Dataset):
     """Multi-speaker activity dataset backed by AMI/NOTSOFAR Lhotse cut manifests.
 
     One example per chunk (mt-asr chunking); item = turn-level activity of every
-    kept speaker, shape (max_speakers, T). ``self.buckets`` holds each example's
-    difficulty bucket (0 easy, 1 medium, 2 hard) for balanced sampling.
+    kept speaker, shape (max_speakers, T). Used only to BUILD the compact chunk index of
+    ``AudioActivityDataset`` (first launch); later launches reload that index instead.
     """
 
     def __init__(
@@ -251,7 +208,6 @@ class MT_AMI_Activity_Dataset(torch.utils.data.Dataset):
 
         self.chunks: List[_Chunk] = []
         self.examples: List[_Example] = []
-        self.buckets: List[int] = []
         self.stats: Dict[str, int] = defaultdict(int)
         self._prepare_index()
 
@@ -549,12 +505,6 @@ class MT_AMI_Activity_Dataset(torch.utils.data.Dataset):
             self.stats[f"chunks_with_{min(len(ranked), self.max_speakers)}_spk"] += 1
             self.examples.append(_Example(chunk=chunk, speakers=tuple(kept)))
 
-        # Difficulty bucket of every example (from its offset-0 activity)
-        for example in self.examples:
-            bucket = int(difficulty_bucket(self._activity(example)[None], self.fps)[0])
-            self.buckets.append(bucket)
-            self.stats[f"bucket_{BUCKET_NAMES[bucket]}"] += 1
-
         self.stats["sessions"] = len(self.sessions)
         self.stats["chunks"] = len(self.chunks)
         self.stats["examples"] = len(self.examples)
@@ -587,294 +537,6 @@ class MT_AMI_Activity_Dataset(torch.utils.data.Dataset):
 
     def __len__(self) -> int:
         return len(self.examples)
-
-
-# ============================================================
-# Simulated data: turn-taking conversation simulator with density control
-# ============================================================
-class ConversationSimulator(torch.utils.data.Dataset):
-    """Simulates multi-speaker activity (max_speakers, T).
-
-    ``density`` in [0, 1] interpolates between an easy regime (few speakers,
-    rare overlap, long turns) and a hard one (3-4 speakers, frequent overlap,
-    many backchannels, short fast exchanges, parallel side conversations):
-
-        speaker-count weights   [.30,.40,.20,.10] -> [.05,.15,.35,.45]   (max_speakers = 4)
-        overlapping transition  0.15 -> 0.40
-        max backchannel rate    0.15 -> 0.50 /s
-        median utterance        ~2.5 s -> ~1.2 s
-        parallel conversation   0.0 -> 0.3
-    """
-
-    EASY_COUNT_W4 = (0.30, 0.40, 0.20, 0.10)
-    HARD_COUNT_W4 = (0.05, 0.15, 0.35, 0.45)
-
-    def __init__(self, num_samples: int, fps: int = 100, chunk_seconds: float = 30.0,
-                 max_speakers: int = 4, density: float = 0.5,
-                 min_segment: float = 0.1, seed: Optional[int] = None):
-        super().__init__()
-        self.num_samples = int(num_samples)
-        self.fps = int(fps)
-        self.chunk_seconds = float(chunk_seconds)
-        self.num_frames = int(round(chunk_seconds * fps))
-        self.max_speakers = int(max_speakers)
-        self.min_segment = float(min_segment)
-        self.seed = seed                       # None -> fresh randomness every item (training)
-        self.set_density(density)
-
-    def set_density(self, density: float) -> None:
-        d = float(np.clip(density, 0.0, 1.0))
-        self.density = d
-        lerp = lambda a, b: a + (b - a) * d
-        S = self.max_speakers
-        if S == 4:
-            easy, hard = np.array(self.EASY_COUNT_W4), np.array(self.HARD_COUNT_W4)
-        else:
-            k = np.arange(1, S + 1, dtype=np.float64)
-            easy, hard = (S + 1 - k), k
-            easy, hard = easy / easy.sum(), hard / hard.sum()
-        w = lerp(easy, hard)
-        self.speaker_count_weights = w / w.sum()
-        self.p_overlap = lerp(0.15, 0.40)
-        self.bc_rate_max = lerp(0.15, 0.50)
-        self.utt_median = math.exp(lerp(math.log(2.5), math.log(1.2)))
-        self.p_parallel = lerp(0.0, 0.3)
-
-    # ---------------- generative process ----------------
-    def _turn_taking(self, rng, speakers, dominance, median_utt, join, eff):
-        """Floor-holder turn-taking among ``speakers``. Returns (segments, floor_spans)."""
-        segments, floor_spans = [], []
-        talkers = [k for k in speakers if dominance[k] > 0]
-        if not talkers:
-            return segments, floor_spans
-        t = rng.exponential(0.5)                                   # leading silence
-        current = None
-        while t < eff:
-            available = [k for k in talkers if join[k] <= t]
-            if not available:
-                pending = [join[k] for k in talkers if join[k] > t]
-                if not pending:
-                    break
-                t = min(pending)
-                continue
-
-            if current is not None and len(available) > 1 and rng.random() > 0.15:
-                candidates = [k for k in available if k != current]
-            else:
-                candidates = available
-            p = dominance[candidates] / dominance[candidates].sum()
-            speaker = int(rng.choice(candidates, p=p))
-
-            duration = float(np.clip(rng.lognormal(np.log(median_utt[speaker]), 0.6), 0.2, 15.0))
-            start, end = t, min(t + duration, eff)
-            floor_spans.append((speaker, start, end))
-
-            pos = start                                            # phrases + intra-turn pauses
-            while pos < end:
-                phrase_end = min(pos + rng.lognormal(np.log(1.2), 0.5), end)
-                if phrase_end - pos >= self.min_segment:
-                    segments.append((speaker, pos, phrase_end))
-                pos = phrase_end + rng.uniform(0.1, 0.4)
-
-            if speaker == current:
-                gap = rng.uniform(0.3, 1.5)
-            else:
-                r = rng.random()
-                if r < self.p_overlap:                             # overlapping start / interruption
-                    gap = -rng.uniform(0.0, min(1.0, 0.5 * (end - start)))
-                elif r < self.p_overlap + 0.65 * (1 - self.p_overlap):
-                    gap = max(0.0, rng.normal(0.2, 0.15))          # normal short gap
-                else:
-                    gap = rng.exponential(2.0 * (1.0 - 0.5 * self.density))   # long silence
-            current = speaker
-            t = end + gap
-        return segments, floor_spans
-
-    def _simulate(self, rng: np.random.Generator) -> List[Tuple[int, float, float]]:
-        if rng.random() < 0.01:
-            return []                                              # fully silent chunk
-
-        eff = self.chunk_seconds if rng.random() < 0.7 else rng.uniform(5.0, self.chunk_seconds)
-        K = int(rng.choice(np.arange(1, self.max_speakers + 1), p=self.speaker_count_weights))
-
-        dominance = rng.dirichlet([1.5] * K)
-        median_utt = np.exp(rng.normal(np.log(self.utt_median), 0.4, K))
-        bc_rate = rng.uniform(0.0, self.bc_rate_max, K)
-        join = np.where(rng.random(K) < 0.15, rng.uniform(0.0, 0.7 * eff, K), 0.0)
-
-        if K >= 2 and rng.random() < 0.1:                          # listener-only speaker
-            k = int(rng.integers(K))
-            dominance[k] = 0.0
-            bc_rate[k] = rng.uniform(0.2, max(0.5, self.bc_rate_max))
-            dominance = dominance / dominance.sum()
-
-        # Parallel side conversation: two subgroups take turns independently
-        groups = [list(range(K))]
-        if K >= 3 and rng.random() < self.p_parallel:
-            perm = list(rng.permutation(K))
-            split = int(rng.integers(1, K))
-            g1, g2 = perm[:split], perm[split:]
-            if any(dominance[k] > 0 for k in g1) and any(dominance[k] > 0 for k in g2):
-                groups = [g1, g2]
-        for g in groups:                                           # someone talks from the start
-            talkers = [k for k in g if dominance[k] > 0]
-            if talkers:
-                join[max(talkers, key=lambda k: dominance[k])] = 0.0
-
-        segments: List[Tuple[int, float, float]] = []
-        floor_spans: List[Tuple[int, float, float]] = []
-        for g in groups:
-            seg, spans = self._turn_taking(rng, g, dominance, median_utt, join, eff)
-            segments += seg
-            floor_spans += spans
-
-        for holder, start, end in floor_spans:                     # backchannels from listeners
-            for k in range(K):
-                if k == holder or join[k] > start:
-                    continue
-                for _ in range(rng.poisson(bc_rate[k] * (end - start))):
-                    bc_start = rng.uniform(start, end)
-                    bc_end = min(bc_start + rng.uniform(0.2, 0.8), eff)
-                    if bc_end - bc_start >= self.min_segment:
-                        segments.append((k, bc_start, bc_end))
-        return segments
-
-    def _rasterize(self, segments: List[Tuple[int, float, float]]) -> torch.Tensor:
-        T = self.num_frames
-        activity = torch.zeros(self.max_speakers, T)
-        for speaker, start, end in segments:
-            s = max(0, int(round(start * self.fps)))
-            e = min(T, int(round(end * self.fps)))
-            if e > s:
-                activity[speaker, s:e] = 1.0
-        return _order_rows_by_onset(activity)
-
-    def __getitem__(self, index: int) -> torch.Tensor:
-        rng = np.random.default_rng(None if self.seed is None else self.seed + index)
-        return self._rasterize(self._simulate(rng))
-
-    def __len__(self) -> int:
-        return self.num_samples
-
-
-# ============================================================
-# Activity-mixing augmentation
-# ============================================================
-class MixAugment(torch.utils.data.Dataset):
-    """With prob ``p_mix``, stack the active rows of a random partner sample onto
-    this one (only if the total number of speakers fits in ``max_speakers``)."""
-
-    def __init__(self, dataset: torch.utils.data.Dataset, p_mix: float, max_speakers: int,
-                 tries: int = 5):
-        super().__init__()
-        self.dataset = dataset
-        self.p_mix = float(p_mix)
-        self.max_speakers = int(max_speakers)
-        self.tries = int(tries)
-
-    def __len__(self) -> int:
-        return len(self.dataset)
-
-    def __getitem__(self, index: int) -> torch.Tensor:
-        x = self.dataset[index]
-        if random.random() >= self.p_mix:
-            return x
-        rows_x = x[x.sum(-1) > 0]
-        k1 = rows_x.shape[0]
-        if k1 >= self.max_speakers:
-            return x
-        for _ in range(self.tries):
-            y = self.dataset[random.randrange(len(self.dataset))]
-            rows_y = y[y.sum(-1) > 0]
-            k2 = rows_y.shape[0]
-            if 0 < k2 <= self.max_speakers - k1:
-                out = torch.zeros_like(x)
-                out[:k1] = rows_x
-                out[k1:k1 + k2] = rows_y
-                return _order_rows_by_onset(out)
-        return x
-
-
-# ============================================================
-# Data module (rebuilds the train loader every epoch for the curriculum)
-# ============================================================
-def collate_activity(batch: List[torch.Tensor]) -> torch.Tensor:
-    return torch.stack(batch, dim=0)                               # (B, max_speakers, T)
-
-
-def _bucket_weights(buckets: Sequence[int], alpha: float) -> np.ndarray:
-    """Per-example weights ∝ freq(bucket)^-alpha, normalised to sum 1."""
-    b = np.asarray(buckets)
-    counts = np.bincount(b, minlength=len(BUCKET_NAMES)).astype(np.float64)
-    w = np.power(np.maximum(counts[b], 1.0), -float(alpha))
-    return w / w.sum()
-
-
-class ActivityData(L.LightningDataModule):
-    def __init__(self, batch_size: int, train_manifests: Sequence[str], val_manifests: Sequence[str],
-                 stages: Sequence[dict], simu_samples: int = 100_000, fps: int = 100,
-                 chunk_seconds: float = 30.0, max_speakers: int = 4, num_workers: int = 2):
-        super().__init__()
-        for s in stages:
-            if s["train_source"] not in {"both", "real", "simu"}:
-                raise ValueError(f"train_source must be 'both', 'real' or 'simu', got {s['train_source']!r}")
-        self.batch_size = batch_size
-        self.num_workers = num_workers
-        self.stages = list(stages)
-        self.simu_samples = int(simu_samples)
-        self.common = dict(fps=fps, chunk_seconds=chunk_seconds, max_speakers=max_speakers)
-        self.max_speakers = max_speakers
-
-        self.real_train = None
-        if any(s["train_source"] in {"both", "real"} for s in self.stages):
-            self.real_train = MT_AMI_Activity_Dataset(train_manifests, random_offset=True, **self.common)
-            print("real train stats:", dict(self.real_train.stats))
-        self.val_dataset = MT_AMI_Activity_Dataset(val_manifests, random_offset=False, **self.common)
-        print("real val stats:", dict(self.val_dataset.stats))
-
-    def train_dataloader(self):
-        epoch = self.trainer.current_epoch if self.trainer is not None else 0
-        stage, stage_idx, density = stage_at(self.stages, epoch)
-        source = stage["train_source"]
-
-        parts, weights = [], []
-        if source in {"both", "real"}:
-            parts.append(self.real_train)
-            weights.append(_bucket_weights(self.real_train.buckets, stage.get("alpha", 0.0)))
-        if source in {"both", "simu"}:
-            simu = ConversationSimulator(self.simu_samples, density=density, **self.common)
-            parts.append(simu)
-            weights.append(np.full(len(simu), 1.0 / len(simu)))
-
-        # Mass of each part: stage['sim_share'] for the simulator, else its natural size proportion
-        sizes = np.array([len(p) for p in parts], dtype=np.float64)
-        shares = sizes / sizes.sum()
-        if len(parts) == 2 and stage.get("sim_share") is not None:
-            shares = np.array([1.0 - stage["sim_share"], stage["sim_share"]])
-        sample_weights = np.concatenate([w * s for w, s in zip(weights, shares)])
-
-        dataset = parts[0] if len(parts) == 1 else torch.utils.data.ConcatDataset(parts)
-        if stage.get("p_mix", 0.0) > 0:
-            dataset = MixAugment(dataset, stage["p_mix"], self.max_speakers)
-        sampler = torch.utils.data.WeightedRandomSampler(
-            torch.as_tensor(sample_weights, dtype=torch.double),
-            num_samples=len(dataset), replacement=True)
-
-        rank_zero_info(f"[epoch {epoch}] stage {stage_idx} '{stage.get('name', stage_idx)}': "
-                       f"source={source} density={density:.2f} alpha={stage.get('alpha', 0.0)} "
-                       f"p_mix={stage.get('p_mix', 0.0)} size={len(dataset)}")
-        return torch.utils.data.DataLoader(dataset,
-                                           batch_size=self.batch_size,
-                                           sampler=sampler,
-                                           num_workers=self.num_workers,
-                                           collate_fn=collate_activity)
-
-    def val_dataloader(self):
-        return torch.utils.data.DataLoader(self.val_dataset,
-                                           batch_size=self.batch_size,
-                                           shuffle=False,
-                                           num_workers=self.num_workers,
-                                           collate_fn=collate_activity)
 
 
 # ============================================================
@@ -975,201 +637,6 @@ class ActivityRVQCodec(nn.Module):
 
 
 # ============================================================
-# Losses
-# ============================================================
-def boundary_overlap_weights(x: torch.Tensor, beta_boundary: float, beta_overlap: float,
-                             boundary_frames: int) -> torch.Tensor:
-    """w = 1 + beta_b * near_boundary + beta_o * overlap, shape (B, S, T). Detached."""
-    with torch.no_grad():
-        change = (x[..., 1:] != x[..., :-1]).float()                    # (B, S, T-1)
-        edge = torch.maximum(F.pad(change, (1, 0)), F.pad(change, (0, 1)))   # frames on both sides
-        k = int(boundary_frames)
-        boundary = F.max_pool1d(edge, kernel_size=2 * k + 1, stride=1, padding=k) if k > 0 else edge
-        overlap = (x.sum(1, keepdim=True) >= 2).float().expand_as(x)
-        return 1.0 + beta_boundary * boundary + beta_overlap * overlap
-
-
-# ============================================================
-# Lightning module
-# ============================================================
-class ActivityCodecTask(L.LightningModule):
-    def __init__(self, codec: ActivityRVQCodec, stages: Sequence[dict], fps: int = 100,
-                 rec_loss: str = "bce", lambda_commit: float = 1.0, pos_weight: Optional[float] = None,
-                 beta_boundary: float = 2.0, beta_overlap: float = 1.0, boundary_frames: int = 3,
-                 focal_gamma: float = 0.0, lambda_count: float = 0.1,
-                 lr: float = 1e-4, warmup_steps: int = 0, eval_nq: Sequence[int] = (2, 4)):
-        super().__init__()
-        if rec_loss not in {"bce", "mse"}:
-            raise ValueError(f"rec_loss must be 'bce' or 'mse', got {rec_loss!r}")
-        self.save_hyperparameters(ignore=["codec"])
-        self.codec = codec
-        if pos_weight is not None:
-            self.register_buffer("pos_weight", torch.tensor(float(pos_weight)), persistent=False)
-        else:
-            self.pos_weight = None
-        n_q = len(self.codec.quantizer.layers)
-        self.eval_nq = [k for k in eval_nq if 0 < k < n_q]
-        self._nq_probe_ok = True
-        # validation accumulator groups: total, easy, med, hard, spk1..spkS
-        self._group_names = ["all"] + list(BUCKET_NAMES) + [f"spk{s}" for s in range(1, codec.max_speakers + 1)]
-
-    # ---------------- helpers ----------------
-    def _stage(self):
-        return stage_at(self.hparams.stages, self.current_epoch)
-
-    @staticmethod
-    def _rng(*keys) -> random.Random:
-        seed = 0
-        for k in keys:
-            seed = seed * 1_000_003 + int(k)
-        return random.Random(seed)
-
-    def _set_quantize_dropout(self, enabled: bool) -> None:
-        if hasattr(self.codec.quantizer, "quantize_dropout"):
-            self.codec.quantizer.quantize_dropout = bool(enabled)
-
-    def _losses(self, logits: torch.Tensor, x: torch.Tensor, weighted: bool):
-        hp = self.hparams
-        probs = torch.sigmoid(logits)
-        if hp.rec_loss == "bce":
-            per_frame = F.binary_cross_entropy_with_logits(logits, x, pos_weight=self.pos_weight,
-                                                           reduction="none")
-        else:
-            per_frame = (probs - x) ** 2
-        if not weighted:
-            return per_frame.mean(), torch.zeros((), device=x.device)
-
-        if hp.focal_gamma > 0:
-            p_t = probs * x + (1 - probs) * (1 - x)
-            per_frame = per_frame * (1 - p_t).pow(hp.focal_gamma)
-        w = boundary_overlap_weights(x, hp.beta_boundary, hp.beta_overlap, hp.boundary_frames)
-        rec = (w * per_frame).sum() / w.sum()
-        count = (probs.sum(1) - x.sum(1)).abs().mean()                # speaker-count consistency
-        return rec, count
-
-    @torch.no_grad()
-    def _metrics(self, logits: torch.Tensor, x: torch.Tensor, indices: torch.Tensor) -> Dict[str, torch.Tensor]:
-        pred = logits > 0
-        target = x > 0.5
-        tp = (pred & target).sum().float()
-        fp = (pred & ~target).sum().float()
-        fn = (~pred & target).sum().float()
-        codes = indices[..., 0]
-        usage = codes[codes >= 0].unique().numel() / self.codec.quantizer.codebook_size
-        return {
-            "acc": (pred == target).float().mean(),
-            "f1": 2 * tp / (2 * tp + fp + fn + 1e-8),
-            "use": torch.tensor(float(usage), device=logits.device),
-        }
-
-    # ---------------- train ----------------
-    def training_step(self, batch, batch_idx):
-        x = batch
-        hp = self.hparams
-        stage, stage_idx, _ = self._stage()
-        # Same decision on every DDP rank (seeded by epoch/batch)
-        qdrop = self._rng(self.current_epoch, batch_idx).random() < stage.get("qdrop_prob", 1.0)
-        self._set_quantize_dropout(qdrop)
-
-        weighted = bool(stage.get("weighted_loss", False))
-        logits, indices, commit = self.codec(x)
-        rec, count = self._losses(logits, x, weighted)
-        loss = rec + hp.lambda_commit * commit + (hp.lambda_count * count if weighted else 0.0)
-
-        m = self._metrics(logits, x, indices)
-        self.log_dict({"tl": loss, "tf1": m["f1"]},
-                      on_step=True, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
-        self.log_dict({"trec": rec, "tcount": count, "tc": commit, "tacc": m["acc"], "tuse": m["use"]},
-                      on_step=True, on_epoch=True, logger=True, sync_dist=True)
-        self.log_dict({"stage": float(stage_idx), "qdrop": float(qdrop)},
-                      on_step=True, on_epoch=False, logger=True)
-        return loss
-
-    # ---------------- validation (DER by difficulty) ----------------
-    def on_validation_epoch_start(self):
-        self._set_quantize_dropout(True)          # needed to decode from a subset of codebooks
-        n_levels = len(self.eval_nq) + 1          # probes + full model (last)
-        self._val_acc = torch.zeros(n_levels, len(self._group_names), 4, device=self.device)
-
-    def _accumulate(self, level: int, pred: torch.Tensor, x: torch.Tensor,
-                    bucket: torch.Tensor, n_spk: torch.Tensor) -> None:
-        stats = torch.stack(frame_der_stats(pred, x), dim=1)            # (B, 4): ms, fa, cs, ref
-        acc = self._val_acc[level]
-        acc[0] += stats.sum(0)
-        for b in range(len(BUCKET_NAMES)):
-            acc[1 + b] += stats[bucket == b].sum(0)
-        for s in range(1, self.codec.max_speakers + 1):
-            acc[len(BUCKET_NAMES) + s] += stats[n_spk == s].sum(0)
-
-    def validation_step(self, batch, batch_idx):
-        x = batch
-        hp = self.hparams
-        logits, indices, commit = self.codec(x)
-        rec, count = self._losses(logits, x, weighted=False)
-        loss = rec + hp.lambda_commit * commit
-        m = self._metrics(logits, x, indices)
-        self.log_dict({"vl": loss, "vf1": m["f1"]},
-                      on_step=False, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
-        self.log_dict({"vrec": rec, "vc": commit, "vacc": m["acc"], "vuse": m["use"]},
-                      on_step=False, on_epoch=True, logger=True, sync_dist=True)
-
-        bucket = difficulty_bucket(x, hp.fps)
-        n_spk, _, _ = activity_difficulty(x, hp.fps)
-        self._accumulate(len(self.eval_nq), logits > 0, x, bucket, n_spk)
-
-        if self._nq_probe_ok:
-            for level, k in enumerate(self.eval_nq):
-                try:
-                    logits_k = self.codec.logits_from_indices(indices[..., :k], x.shape[-1])
-                except Exception as err:          # API differences across vector_quantize_pytorch versions
-                    rank_zero_info(f"n_q probe disabled: {err}")
-                    self._nq_probe_ok = False
-                    break
-                self._accumulate(level, logits_k > 0, x, bucket, n_spk)
-        return loss
-
-    def on_validation_epoch_end(self):
-        acc = self.trainer.strategy.reduce(self._val_acc, reduce_op="sum")
-        full = acc[-1]
-
-        def der(row):
-            ms, fa, cs, ref = row.tolist()
-            return None if ref <= 0 else (100 * (ms + fa + cs) / ref, 100 * ms / ref, 100 * fa / ref, 100 * cs / ref)
-
-        total = der(full[0])
-        if total is not None:
-            d, ms, fa, cs = total
-            self.log("vder", d, prog_bar=True, logger=True)
-            self.log_dict({"vms": ms, "vfa": fa, "vcs": cs}, logger=True)
-        for g, name in enumerate(self._group_names[1:], start=1):
-            r = der(full[g])
-            if r is not None:
-                self.log(f"vder_{name}", r[0], logger=True)
-        if self._nq_probe_ok:
-            hard = 1 + BUCKET_NAMES.index("hard")
-            for level, k in enumerate(self.eval_nq):
-                for g, suffix in ((0, ""), (hard, "_hard")):
-                    r = der(acc[level, g])
-                    if r is not None:
-                        self.log(f"vder{suffix}_nq{k}", r[0], logger=True)
-
-    # ---------------- optimizer ----------------
-    def configure_optimizers(self):
-        optimizer = torch.optim.Adam(self.parameters(), lr=self.hparams.lr, eps=1e-5)
-        warmup = int(self.hparams.warmup_steps)
-
-        # Linear warmup, then constant x per-stage lr_scale (dataset size varies per
-        # stage, so total steps aren't known up-front for a decay schedule).
-        def lr_lambda(step: int) -> float:
-            warm = min(1.0, (step + 1) / warmup) if warmup > 0 else 1.0
-            return warm * float(self._stage()[0].get("lr_scale", 1.0))
-
-        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
-        return {"optimizer": optimizer,
-                "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}
-
-
-# ============================================================
 # Progress bar
 # ============================================================
 class CustomProgressBar(TQDMProgressBar):
@@ -1189,11 +656,11 @@ class CustomProgressBar(TQDMProgressBar):
         return bar
 
 
-
-
 import sys
 sys.path.append('/kaggle/input/datasets/ngcthun/vibevoce-asr-helper/VibeVoice-main')
 import hashlib
+import json
+from collections import OrderedDict
 import multiprocessing as mp
 from functools import partial
 
@@ -1292,9 +759,9 @@ class Augmentor:
     def __init__(self, rir_manifest: Optional[str] = None, noise_manifest: Optional[str] = None,
                  p_rir: float = 0.5, p_noise: float = 0.5, snr_range=(0.0, 20.0),
                  min_sr: int = 16000, max_rir_seconds: float = 2.0, normalizer=None,
-                 target_sr: int = MODEL_SAMPLE_RATE):
-        self.rirs = self._scan(rir_manifest, "rir", min_sr) if rir_manifest else []
-        self.noises = self._scan(noise_manifest, "noise", min_sr) if noise_manifest else []
+                 target_sr: int = MODEL_SAMPLE_RATE, cache_dir: Optional[str] = None):
+        self.rirs = self._scan(rir_manifest, "rir", min_sr, cache_dir) if rir_manifest else []
+        self.noises = self._scan(noise_manifest, "noise", min_sr, cache_dir) if noise_manifest else []
         self.p_rir = p_rir if self.rirs else 0.0
         self.p_noise = p_noise if self.noises else 0.0
         self.snr_range = (float(snr_range[0]), float(snr_range[1]))
@@ -1308,8 +775,17 @@ class Augmentor:
         return self.p_rir > 0 or self.p_noise > 0
 
     @staticmethod
-    def _scan(manifest: str, name: str, min_sr: int) -> List[Tuple[str, int, int]]:
-        import json
+    def _scan(manifest: str, name: str, min_sr: int,
+              cache_dir: Optional[str] = None) -> List[Tuple[str, int, int]]:
+        """Header scan (sample rate / channels / frames) of every file, cached in cache_dir."""
+        cache = None
+        if cache_dir:
+            key = hashlib.md5(json.dumps([_file_sig(manifest), min_sr]).encode()).hexdigest()
+            cache = Path(cache_dir) / f"aug_{name}_{key}.json"
+            if cache.exists():
+                saved = json.loads(cache.read_text())
+                print(saved["summary"] + " (header scan cached)")
+                return [tuple(x) for x in saved["items"]]
         import soundfile as sf
         base = Path(manifest).parent
         items: List[Tuple[str, int, int]] = []
@@ -1336,9 +812,15 @@ class Augmentor:
                     low += 1
                     continue
                 items.append((fp, sr, int(info.frames)))
-        print(f"[augment] {name}: {len(items)} usable files from {manifest} | sample rates "
-              f"{dict(sorted(srs.items()))} | channels {dict(sorted(chans.items()))} | "
-              f"dropped: {missing} missing/unreadable, {low} below {min_sr} Hz")
+        summary = (f"[augment] {name}: {len(items)} usable files from {manifest} | sample rates "
+                   f"{dict(sorted(srs.items()))} | channels {dict(sorted(chans.items()))} | "
+                   f"dropped: {missing} missing/unreadable, {low} below {min_sr} Hz")
+        print(summary)
+        if cache is not None:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_name(f"{cache.stem}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(dict(summary=summary, items=items)))
+            os.replace(tmp, cache)
         if not items:
             print(f"[augment] WARNING: no usable {name} files -> {name} augmentation disabled")
         return items
@@ -1417,9 +899,9 @@ def _cache_one_session(job):
     full = to_mono(session.load_audio(), ds.mono)
     pieces, rows, off = [], [], 0
     for i in ex_ids:
-        ch = ds.examples[i].chunk
-        a = max(0, int(round((ch.start - float(session.start)) * sr)))
-        b = a + int(round((ch.end - ch.start) * sr))
+        start, end = float(ds.ex_start[i]), float(ds.ex_end[i])
+        a = max(0, int(round((start - float(session.start)) * sr)))
+        b = a + int(round((end - start) * sr))
         speech, vae, dur = prepare_speech(full[a:b], sr, ds.normalizer)
         x = speech.numpy().astype(np.float16)
         pieces.append(x)
@@ -1433,38 +915,39 @@ def _cache_one_session(job):
 
 def build_audio_cache(ds, cache_dir, num_proc: int = 16) -> None:
     """Build (or reuse) the audio cache of ``ds`` in ``cache_dir``. meta.npz is written last,
-    so an interrupted build is detected and redone; the key changes if the chunk list changes.
+    so an interrupted build is detected and redone; the key changes if the chunk list changes
+    (caches written by _faster.py / earlier v2 runs are recognised and reused).
     The cache always holds CLEAN speech: RIR / noise are added on the fly in __getitem__."""
     assert getattr(ds, "augment", None) is None, \
         "build the audio cache before attaching the Augmentor (the cache must stay clean)"
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    key = hashlib.md5(("\n".join(e.chunk.id for e in ds.examples)
-                       + f"|mono={ds.mono}").encode()).hexdigest()
+    key, accepted = ds.audio_cache_keys()
     meta_path = cache_dir / "meta.npz"
     if meta_path.exists():
         try:
-            if str(np.load(meta_path)["key"]) == key:
+            if str(np.load(meta_path)["key"]) in accepted:
                 print(f"audio cache ok: {cache_dir}")
                 return
         except Exception:
             pass
     by_sess: Dict[int, List[int]] = defaultdict(list)
-    for i, e in enumerate(ds.examples):
-        by_sess[e.chunk.session_index].append(i)
-    jobs = [(s, ids, str(cache_dir / f"sess_{s}.npy")) for s, ids in sorted(by_sess.items())]
-    total_h = sum(e.chunk.end - e.chunk.start for e in ds.examples) / 3600
-    print(f"building audio cache {cache_dir}: {len(ds.examples)} chunks, {len(jobs)} sessions, "
+    for i, sidx in enumerate(ds.ex_sess.tolist()):
+        by_sess[sidx].append(i)
+    jobs = [(sidx, ids, str(cache_dir / f"sess_{sidx}.npy")) for sidx, ids in sorted(by_sess.items())]
+    total_h = float((ds.ex_end - ds.ex_start).sum()) / 3600
+    print(f"building audio cache {cache_dir}: {len(ds)} chunks, {len(jobs)} sessions, "
           f"{total_h:.1f} h (~{total_h * 3600 * MODEL_SAMPLE_RATE * 2 / 1e9:.1f} GB)")
 
     global _CACHE_DS
+    _ = ds.sessions                         # load the manifests ONCE here; forked workers share them
     _CACHE_DS = ds
-    meta = np.zeros((len(ds.examples), 4), dtype=np.int64)     # sess, offset, n_samples, vae_len
-    dur = np.zeros(len(ds.examples), dtype=np.float64)
+    meta = np.zeros((len(ds), 4), dtype=np.int64)               # sess, offset, n_samples, vae_len
+    dur = np.zeros(len(ds), dtype=np.float64)
     with mp.get_context("fork").Pool(num_proc) as pool:
         for k, rows in enumerate(pool.imap_unordered(_cache_one_session, jobs), 1):
-            for i, s, off, n, vae, d in rows:
-                meta[i] = (s, off, n, vae)
+            for i, sidx, off, n, vae, d in rows:
+                meta[i] = (sidx, off, n, vae)
                 dur[i] = d
             if k % 20 == 0 or k == len(jobs):
                 print(f"  cache {cache_dir.name}: {k}/{len(jobs)} sessions")
@@ -1476,46 +959,178 @@ def build_audio_cache(ds, cache_dir, num_proc: int = 16) -> None:
 # ============================================================
 # Data: chunks (mt-asr chunking) with audio + all-speaker activity
 # ============================================================
-class AudioActivityDataset(MT_AMI_Activity_Dataset):
+INDEX_VERSION = 1
+MAX_OPEN_MEMMAPS = 256      # per loader worker; bounded (an unbounded dict of ~400k memmaps
+                            # exhausts vm.max_map_count and slows every worker down)
+
+
+def _file_sig(path: str) -> list:
+    st = os.stat(path)
+    return [os.path.abspath(path), int(st.st_size), int(st.st_mtime)]
+
+
+class AudioActivityDataset(torch.utils.data.Dataset):
     """Item: dict(speech (24 kHz), vae_tok_len, input_ids, acoustic_input_mask,
-    activity (max_speakers, T_max), n_frames)."""
+    activity (max_speakers, T_max), n_frames).
+
+    The chunk list is a compact numpy index (no per-chunk Python objects):
+      * built once with the mt-asr chunker (MT_AMI_Activity_Dataset) and saved to
+        ``index_dir``; later launches reload it in seconds (key: manifest path / size / mtime
+        + chunking parameters), instead of re-parsing every manifest and re-chunking;
+      * forked loader workers share the arrays without copy-on-read memory growth;
+      * lhotse sessions are loaded lazily, only when audio must be decoded (cache build,
+        no-cache path, alignment check) - never in a cached training run.
+    Speaker rows of every chunk are stored already ordered by onset.
+    """
 
     def __init__(self, manifest_path, tokenizer, audio_root: Optional[str] = None,
                  sample_rate: int = 16000, fps: int = 100, max_chunk_duration: float = 30.0,
-                 max_speakers: int = 4, min_chunk_seconds: float = 1.0, mono: str = "ch0"):
-        super().__init__(manifest_path, audio_root=audio_root, fps=fps,
-                         chunk_seconds=max_chunk_duration, max_speakers=max_speakers,
-                         random_offset=False)
+                 max_speakers: int = 4, min_chunk_seconds: float = 1.0, mono: str = "ch0",
+                 index_dir: Optional[str] = None):
+        if mono not in ("ch0", "mean"):
+            raise ValueError(f"mono must be 'ch0' or 'mean', got {mono!r}")
+        self.manifest_paths = normalize_manifest_paths(manifest_path)
+        self.audio_root = str(audio_root) if audio_root is not None else None
         self.sample_rate = int(sample_rate)
-        before = len(self.examples)
-        self.examples = [e for e in self.examples
-                         if e.chunk.end - e.chunk.start >= min_chunk_seconds]
-        self.stats["dropped_short_chunks"] = before - len(self.examples)
-        self.stats["examples"] = len(self.examples)
+        self.fps = int(fps)
+        self.max_speakers = int(max_speakers)
+        self.max_chunk_duration = float(max_chunk_duration)
+        self.num_frames = int(round(max_chunk_duration * fps))
+        self.mono = mono
+        self._sessions = None
+        params = dict(manifests=[_file_sig(p) for p in self.manifest_paths], audio_root=self.audio_root,
+                      fps=self.fps, chunk=self.max_chunk_duration, max_speakers=self.max_speakers,
+                      min_chunk=float(min_chunk_seconds), version=INDEX_VERSION)
+        key = hashlib.md5(json.dumps(params, sort_keys=True).encode()).hexdigest()
+        path = Path(index_dir) / f"index_{key}.npz" if index_dir else None
+        if path is not None and path.exists():
+            self._load_index(path)
+        else:
+            self._build_index(float(min_chunk_seconds))
+            if path is not None:
+                self._save_index(path)
         self.prompt = DiarPrompt(tokenizer)
         self.normalizer = _audio_normalizer()
         self._cache_dir: Optional[str] = None
-        self._mm: Dict[int, np.ndarray] = {}
-        self.mono = mono
+        self._mm: "OrderedDict[int, np.ndarray]" = OrderedDict()
         self.augment: Optional["Augmentor"] = None      # training set only
+
+    # ---------------- index ----------------
+    _ARRAYS = ("ex_sess", "ex_start", "ex_end", "seg", "seg_ptr", "session_ids")
+
+    def _build_index(self, min_chunk_seconds: float) -> None:
+        base = MT_AMI_Activity_Dataset(self.manifest_paths, audio_root=self.audio_root, fps=self.fps,
+                                       chunk_seconds=self.max_chunk_duration,
+                                       max_speakers=self.max_speakers)
+        self._sessions = base.sessions
+        ex = [e for e in base.examples if e.chunk.end - e.chunk.start >= min_chunk_seconds]
+        self.stats = dict(base.stats)
+        self.stats["dropped_short_chunks"] = len(base.examples) - len(ex)
+        self.stats["examples"] = len(ex)
+
+        T = self.num_frames
+        seg: List[Tuple[int, int, int]] = []
+        ptr = [0]
+        for e in ex:
+            c = e.chunk
+            pos = {spk: r for r, spk in enumerate(e.speakers)}
+            rows: List[List[Tuple[int, int]]] = [[] for _ in e.speakers]
+            for turn in c.turns:
+                if turn.speaker not in pos:
+                    continue
+                a = max(0, int(round((turn.start - c.start) * self.fps)))
+                b = min(T, int(round((turn.end - c.start) * self.fps)))
+                if b > a:
+                    rows[pos[turn.speaker]].append((a, b))
+            # same order as _order_rows_by_onset: by first active frame, ties by row; silent rows last
+            order = sorted((min(a for a, _ in r), r_i) for r_i, r in enumerate(rows) if r)
+            for new_row, (_, r_i) in enumerate(order):
+                seg.extend((new_row, a, b) for a, b in rows[r_i])
+            ptr.append(len(seg))
+
+        self.ex_sess = np.array([e.chunk.session_index for e in ex], dtype=np.int64)
+        self.ex_start = np.array([e.chunk.start for e in ex], dtype=np.float64)
+        self.ex_end = np.array([e.chunk.end for e in ex], dtype=np.float64)
+        self.seg = np.asarray(seg, dtype=np.int32).reshape(-1, 3)
+        self.seg_ptr = np.asarray(ptr, dtype=np.int64)
+        self.session_ids = np.array([str(getattr(x.recording, "id", x.id)) for x in self._sessions])
+        # audio-cache keys (same formulas as before -> existing caches are reused)
+        joined = "\n".join(e.chunk.id for e in ex)
+        single_channel = all(int(getattr(x, "num_channels", 1) or 1) == 1 for x in self._sessions)
+        legacy = hashlib.md5(joined.encode()).hexdigest()              # _faster.py (channel mean)
+        self.cache_keys = {m: hashlib.md5((joined + f"|mono={m}").encode()).hexdigest()
+                           for m in ("ch0", "mean")}
+        self.legacy_keys = {"mean": legacy, "ch0": legacy if single_channel else ""}
+
+    def _save_index(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp.npz")
+        meta = json.dumps(dict(stats=self.stats, cache_keys=self.cache_keys, legacy_keys=self.legacy_keys))
+        np.savez(tmp, meta=np.array(meta), **{k: getattr(self, k) for k in self._ARRAYS})
+        os.replace(tmp, path)
+        print(f"chunk index saved: {path}")
+
+    def _load_index(self, path: Path) -> None:
+        z = np.load(path)
+        for k in self._ARRAYS:
+            setattr(self, k, z[k])
+        meta = json.loads(str(z["meta"]))
+        self.stats, self.cache_keys, self.legacy_keys = meta["stats"], meta["cache_keys"], meta["legacy_keys"]
+        print(f"chunk index loaded: {path} ({len(self.ex_sess)} chunks, {len(self.session_ids)} sessions)")
+
+    @property
+    def sessions(self):
+        """lhotse cuts, loaded on first use only (same order as when the index was built)."""
+        if self._sessions is None:
+            sessions = []
+            for p in self.manifest_paths:
+                cuts = CutSet.from_file(p)
+                if self.audio_root:
+                    cuts = cuts.with_recording_path_prefix(Path(self.audio_root))
+                sessions.extend(cuts)
+            if len(sessions) != len(self.session_ids):
+                raise RuntimeError("manifests changed since the chunk index was built; delete the index")
+            self._sessions = sessions
+        return self._sessions
+
+    def audio_cache_keys(self):
+        """(key written with a new audio cache, keys accepted when reusing an existing one)."""
+        key = self.cache_keys[self.mono]
+        return key, {key, self.legacy_keys.get(self.mono, "")} - {""}
+
+    def __len__(self) -> int:
+        return len(self.ex_sess)
+
+    def _activity(self, index: int) -> torch.Tensor:
+        """(max_speakers, T_max) activity, rows ordered by onset."""
+        a = torch.zeros(self.max_speakers, self.num_frames)
+        for r, s, t in self.seg[self.seg_ptr[index]:self.seg_ptr[index + 1]].tolist():
+            a[r, s:t] = 1.0
+        return a
 
     # ---------------- audio cache ----------------
     def attach_cache(self, cache_dir) -> None:
         m = np.load(Path(cache_dir) / "meta.npz")
-        assert m["meta"].shape[0] == len(self.examples), "audio cache does not match the dataset"
+        assert m["meta"].shape[0] == len(self), "audio cache does not match the dataset"
         self._cache_dir, self._cmeta, self._cdur = str(cache_dir), m["meta"], m["dur"]
-        self._mm = {}
+        self._mm = OrderedDict()
 
-    def __getstate__(self):                      # never pickle open memmaps
+    def __getstate__(self):                      # never pickle open memmaps / lhotse sessions
         state = self.__dict__.copy()
-        state["_mm"] = {}
+        state["_mm"] = OrderedDict()
+        state["_sessions"] = None
         return state
 
     def _cached_speech(self, index: int):
         s, off, n, vae = (int(v) for v in self._cmeta[index])
         arr = self._mm.get(s)
-        if arr is None:                           # opened lazily inside each worker
-            arr = self._mm[s] = np.load(f"{self._cache_dir}/sess_{s}.npy", mmap_mode="r")
+        if arr is None:                           # opened lazily inside each worker, LRU-bounded
+            arr = np.load(f"{self._cache_dir}/sess_{s}.npy", mmap_mode="r")
+            self._mm[s] = arr
+            if len(self._mm) > MAX_OPEN_MEMMAPS:
+                self._mm.popitem(last=False)
+        else:
+            self._mm.move_to_end(s)
         speech = torch.from_numpy(np.asarray(arr[off:off + n], dtype=np.float32))
         return speech, vae, float(self._cdur[index])
 
@@ -1536,12 +1151,11 @@ class AudioActivityDataset(MT_AMI_Activity_Dataset):
         return to_mono(cut.load_audio(), self.mono)
 
     def __getitem__(self, index: int) -> Dict:
-        example = self.examples[index]
-        chunk = example.chunk
         if self._cache_dir is not None:
             speech, vae_tok_len, duration = self._cached_speech(index)
         else:                                     # slow path (no cache)
-            audio = self._load_region(chunk.session_index, chunk.start, chunk.end)
+            audio = self._load_region(int(self.ex_sess[index]), float(self.ex_start[index]),
+                                      float(self.ex_end[index]))
             speech, vae_tok_len, duration = prepare_speech(audio, self.sample_rate, self.normalizer)
         if self.augment is not None:
             # on the fly: a new RIR / noise / SNR draw on every access (the cache holds clean
@@ -1554,7 +1168,7 @@ class AudioActivityDataset(MT_AMI_Activity_Dataset):
             "vae_tok_len": vae_tok_len,
             "input_ids": input_ids,
             "acoustic_input_mask": acoustic,
-            "activity": self._activity(example, 0.0),   # (S, T_max), rows ordered by onset
+            "activity": self._activity(index),          # (S, T_max), rows ordered by onset
             "n_frames": n_frames,
         }
 
@@ -1617,7 +1231,7 @@ class DiarData(L.LightningDataModule):
                  prefetch_factor: int = 4, val_num_workers: Optional[int] = None,
                  cache_dir: Optional[str] = None, cache_workers: int = 16, mono: str = "ch0",
                  sim_val_manifests: Optional[Sequence[str]] = None,
-                 augmentor: Optional["Augmentor"] = None):
+                 augmentor: Optional["Augmentor"] = None, index_dir: Optional[str] = None):
         super().__init__()
         self.batch_size = batch_size
         self.num_workers = num_workers
@@ -1625,7 +1239,7 @@ class DiarData(L.LightningDataModule):
         self.prefetch_factor = prefetch_factor
         common = dict(tokenizer=tokenizer, audio_root=audio_root, sample_rate=sample_rate, fps=fps,
                       max_chunk_duration=max_chunk_duration, max_speakers=max_speakers,
-                      min_chunk_seconds=min_chunk_seconds, mono=mono)
+                      min_chunk_seconds=min_chunk_seconds, mono=mono, index_dir=index_dir)
         self.train_dataset = AudioActivityDataset(train_manifests, **common)
         print("train stats:", dict(self.train_dataset.stats))
         self.val_dataset = AudioActivityDataset(val_manifests, **common)
@@ -1727,11 +1341,13 @@ def check_alignment(dataset: AudioActivityDataset, n: int = 4,
     idx = rng.choice(len(dataset), size=min(n, len(dataset)), replace=False)
     hop = dataset.sample_rate // dataset.fps
     for j, i in enumerate(idx):
-        ex = dataset.examples[int(i)]
-        ch = ex.chunk
-        sess = dataset.sessions[ch.session_index]
-        audio = dataset._load_region(ch.session_index, ch.start, ch.end)
-        act = dataset._activity(ex, 0.0).numpy()                        # (S, T_max)
+        i = int(i)
+        s_idx = int(dataset.ex_sess[i])
+        c_start, c_end = float(dataset.ex_start[i]), float(dataset.ex_end[i])
+        sess_id = str(dataset.session_ids[s_idx])
+        sess = dataset.sessions[s_idx]
+        audio = dataset._load_region(s_idx, c_start, c_end)
+        act = dataset._activity(i).numpy()                              # (S, T_max)
         T = min(act.shape[1], len(audio) // hop)
         frames = audio[: T * hop].reshape(T, hop)
         db = 10 * np.log10(np.mean(frames ** 2, axis=1) + 1e-10)
@@ -1739,10 +1355,10 @@ def check_alignment(dataset: AudioActivityDataset, n: int = 4,
         a_db = float(db[any_act].mean()) if any_act.any() else float("nan")
         s_db = float(db[~any_act].mean()) if (~any_act).any() else float("nan")
         flag = "" if not (a_db <= s_db + 3.0) else "   <-- WARNING: possible misalignment"
-        print(f"[align {j}] {ch.session_id} cut.start={float(sess.start):.2f} "
+        print(f"[align {j}] {sess_id} cut.start={float(sess.start):.2f} "
               f"cut.dur={float(sess.duration):.1f} "
-              f"chunk=[{ch.start:.2f},{ch.end:.2f}] audio={len(audio) / dataset.sample_rate:.2f}s "
-              f"act_frames={int(math.ceil((ch.end - ch.start) * dataset.fps))} "
+              f"chunk=[{c_start:.2f},{c_end:.2f}] audio={len(audio) / dataset.sample_rate:.2f}s "
+              f"act_frames={int(math.ceil((c_end - c_start) * dataset.fps))} "
               f"active={a_db:.1f}dB silent={s_db:.1f}dB{flag}")
         try:
             import soundfile as sf
@@ -1762,7 +1378,7 @@ def check_alignment(dataset: AudioActivityDataset, n: int = 4,
                            extent=(0, T / dataset.fps, act.shape[0] - 0.5, -0.5))
             axes[1].set_ylabel("speaker")
             axes[1].set_xlabel("seconds (from chunk start)")
-            fig.suptitle(f"{ch.session_id} [{ch.start:.2f}, {ch.end:.2f}]")
+            fig.suptitle(f"{sess_id} [{c_start:.2f}, {c_end:.2f}]")
             fig.tight_layout()
             fig.savefig(out / f"chunk_{j}.png", dpi=100)
             plt.close(fig)
@@ -2237,6 +1853,9 @@ if __name__ == "__main__":
     # None = old behaviour (decode every sample on the fly; slow).
     AUDIO_CACHE = str(OUT_ROOT / "audio_cache")
     CACHE_WORKERS = 16                 # processes used to build the cache (one session per process)
+    # Chunk index + RIR/noise header scans, built on the first launch and reloaded afterwards
+    # (skips re-parsing the lhotse manifests and re-chunking ~400k mixtures at every start).
+    INDEX_CACHE = str(OUT_ROOT / "index_cache")
 
     # Data
     SAMPLE_RATE = 16000                # processing rate; resampled to 24 kHz for the tokenizers
@@ -2343,7 +1962,8 @@ if __name__ == "__main__":
                        n_q=N_Q, codebook_size=CODEBOOK_SIZE, n_down=N_DOWN)
 
     augmentor = Augmentor(RIR_MANIFEST, NOISE_MANIFEST, p_rir=P_RIR, p_noise=P_NOISE,
-                          snr_range=SNR_RANGE, min_sr=MIN_AUG_SR, normalizer=_audio_normalizer())
+                          snr_range=SNR_RANGE, min_sr=MIN_AUG_SR, normalizer=_audio_normalizer(),
+                          cache_dir=INDEX_CACHE)
 
     # Data first: the audio cache is built (once) before the 7B model is loaded
     data = DiarData(tokenizer, cfg["batch_size"], TRAIN_MANIFESTS, VAL_MANIFESTS,
@@ -2352,7 +1972,7 @@ if __name__ == "__main__":
                     min_chunk_seconds=MIN_CHUNK_SECONDS, num_workers=NUM_WORKERS,
                     prefetch_factor=PREFETCH_FACTOR, val_num_workers=VAL_NUM_WORKERS,
                     cache_dir=AUDIO_CACHE, cache_workers=CACHE_WORKERS, mono=MONO,
-                    sim_val_manifests=SIM_VAL_MANIFESTS, augmentor=augmentor)
+                    sim_val_manifests=SIM_VAL_MANIFESTS, augmentor=augmentor, index_dir=INDEX_CACHE)
     if BENCH_LOADER:
         benchmark_loader(data.train_dataloader(), BENCH_LOADER)
         sys.exit(0)
