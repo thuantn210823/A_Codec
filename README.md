@@ -48,9 +48,13 @@ The VibeVoice diarization scripts (`vibevoice_diar_train*.py`) additionally
 load the pretrained VibeVoice-ASR checkpoint and reuse the activity codec from
 `A_codec_train_balanced.py`.
 
+Two example Lhotse cut manifests are committed for reference: `cutset.jsonl`
+(small simulated AMI set) and `aishell4_cutset_test.jsonl` (AISHELL-4 test
+recordings).
+
 Dataset paths are hard-coded for the Kaggle environment and should be
-adjusted for local runs. Data and checkpoints are not included in this
-repository.
+adjusted for local runs. Data and checkpoints are otherwise not included in
+this repository.
 
 ## Usage
 
