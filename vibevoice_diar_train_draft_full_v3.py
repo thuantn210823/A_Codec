@@ -1607,7 +1607,9 @@ def pit_align(pred: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
     """Permute the rows of pred (B, S, T) bool to best match ref: Hungarian assignment that
     maximises co-active frames (the md-eval speaker mapping). ~1 ms per sample on CPU."""
     from scipy.optimize import linear_sum_assignment
-    ov = torch.einsum("bit,bjt->bij", pred.float(), ref.float()).cpu().numpy()
+    # exact integer co-activity counts (an einsum under bf16 autocast returns bf16, which
+    # .numpy() rejects and which rounds counts > 256)
+    ov = (pred[:, :, None] & ref[:, None]).sum(-1).cpu().numpy()          # (B, S_pred, S_ref)
     out = torch.zeros_like(pred)
     for b in range(pred.shape[0]):
         rows, cols = linear_sum_assignment(-ov[b])
