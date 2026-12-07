@@ -1621,7 +1621,7 @@ def pit_align(pred: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
 # Lightning module
 # ============================================================
 VAL_PREFIXES = ("", "sim_")              # dataloader 0: real val (AISHELL-4 ...), 1: held-out simulated
-DER_NAMES = ("gen", "pit", "tf", "oracle", "spk1", "spk2", "spk3p")
+DER_NAMES = ("gen", "pit", "tf", "oracle", "spk1", "spk2", "spk3p", "pit_spk1", "pit_spk2", "pit_spk3p")
 
 
 class VibeVoiceDiarTask(L.LightningModule):
@@ -1791,15 +1791,19 @@ class VibeVoiceDiarTask(L.LightningModule):
         ms, fa, cs, n_ref = frame_der_stats(pred, ref)
         stats = torch.stack([ms, fa, cs, n_ref], dim=-1)                       # (B, 4)
         self._val_der[p, self.der_names.index(name)] += stats.sum(0)
+        pit = None
         if by_spk and self._pit_ok:                                            # permutation-invariant
             try:
-                pit = torch.stack(frame_der_stats(pit_align(raw, ref), ref), dim=-1)
+                pit = torch.stack(frame_der_stats(pit_align(raw, ref), ref), dim=-1)   # (B, 4)
                 self._val_der[p, self.der_names.index("pit")] += pit.sum(0)
             except ImportError as err:
                 rank_zero_info(f"vder_pit disabled (scipy missing): {err}")
                 self._pit_ok = False
         if by_spk:
             n_spk = ref.any(-1).sum(1)
+            if pit is not None:
+                for nm, m in (("pit_spk1", n_spk <= 1), ("pit_spk2", n_spk == 2), ("pit_spk3p", n_spk >= 3)):
+                    self._val_der[p, self.der_names.index(nm)] += pit[m].sum(0)
             for nm, m in (("spk1", n_spk <= 1), ("spk2", n_spk == 2), ("spk3p", n_spk >= 3)):
                 self._val_der[p, self.der_names.index(nm)] += stats[m].sum(0)
 
@@ -1862,8 +1866,11 @@ class VibeVoiceDiarTask(L.LightningModule):
             if n0 > 0:
                 out.update({f"{prefix}vacc0_audio": ca0 / n0, f"{prefix}vacc0_noaudio": cn0 / n0,
                             f"{prefix}vacc_audio": ca / n, f"{prefix}vacc_noaudio": cn / n})
+            # checkpoints monitor vder_pit: without scipy fall back to the onset-sorted vder
+            if f"{prefix}vder" in out and f"{prefix}vder_pit" not in out:
+                out[f"{prefix}vder_pit"] = out[f"{prefix}vder"]
             for key, val in out.items():
-                self.log(key, val, prog_bar=(key == "vder"), logger=True)
+                self.log(key, val, prog_bar=(key in ("vder", "vder_pit")), logger=True)
 
     # ---------------- checkpoint: trainable weights only ----------------
     def _keep_key(self, key: str) -> bool:
@@ -2089,8 +2096,8 @@ if __name__ == "__main__":
     print(f"[{cfg['name']}] trainable parameters: {n_train:,}")
 
     checkpoint_callback = ModelCheckpoint(dirpath=str(stage_dir / "checkpoints"),
-                                          save_top_k=3, monitor="vder", mode="min", save_last=True,
-                                          filename="VVDiar-{epoch}-{step}-{vder:.4f}")
+                                          save_top_k=3, monitor="vder_pit", mode="min", save_last=True,
+                                          filename="VVDiar-{epoch}-{step}-{vder_pit:.4f}")
     vl_checkpoint = ModelCheckpoint(dirpath=str(stage_dir / "checkpoints"),
                                     save_top_k=1, monitor="vl", mode="min",
                                     filename="VVDiar-best_vl-{epoch}-{step}-{vl:.4f}")
