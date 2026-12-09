@@ -996,9 +996,17 @@ class AudioActivityDataset(torch.utils.data.Dataset):
     def __init__(self, manifest_path, tokenizer, audio_root: Optional[str] = None,
                  sample_rate: int = 16000, fps: int = 100, max_chunk_duration: float = 30.0,
                  max_speakers: int = 4, min_chunk_seconds: float = 1.0, mono: str = "ch0",
-                 index_dir: Optional[str] = None):
+                 index_dir: Optional[str] = None, chunking: str = "window",
+                 chunk_shift: Optional[float] = None):
         if mono not in ("ch0", "mean"):
             raise ValueError(f"mono must be 'ch0' or 'mean', got {mono!r}")
+        if chunking not in ("window", "pause"):
+            raise ValueError(f"chunking must be 'window' or 'pause', got {chunking!r}")
+        self.chunking = chunking
+        # window mode: windows of max_chunk_duration seconds, one every chunk_shift seconds
+        self.chunk_shift = float(chunk_shift if chunk_shift is not None else max_chunk_duration)
+        if chunking == "window" and not 0 < self.chunk_shift <= max_chunk_duration:
+            raise ValueError("chunk_shift must be in (0, max_chunk_duration]")
         self.manifest_paths = normalize_manifest_paths(manifest_path)
         self.audio_root = str(audio_root) if audio_root is not None else None
         self.sample_rate = int(sample_rate)
@@ -1010,7 +1018,8 @@ class AudioActivityDataset(torch.utils.data.Dataset):
         self._sessions = None
         params = dict(manifests=[_file_sig(p) for p in self.manifest_paths], audio_root=self.audio_root,
                       fps=self.fps, chunk=self.max_chunk_duration, max_speakers=self.max_speakers,
-                      min_chunk=float(min_chunk_seconds), version=INDEX_VERSION)
+                      min_chunk=float(min_chunk_seconds), version=INDEX_VERSION, chunking=chunking,
+                      shift=self.chunk_shift if chunking == "window" else None)
         key = hashlib.md5(json.dumps(params, sort_keys=True).encode()).hexdigest()
         path = Path(index_dir) / f"index_{key}.npz" if index_dir else None
         if path is not None and path.exists():
@@ -1028,19 +1037,27 @@ class AudioActivityDataset(torch.utils.data.Dataset):
     # ---------------- index ----------------
     _ARRAYS = ("ex_sess", "ex_start", "ex_end", "seg", "seg_ptr", "session_ids")
 
-    def _build_index(self, min_chunk_seconds: float) -> None:
+    def _load_sessions(self) -> list:
+        sessions = []
+        for p in self.manifest_paths:
+            cuts = CutSet.from_file(p)
+            if self.audio_root:
+                cuts = cuts.with_recording_path_prefix(Path(self.audio_root))
+            sessions.extend(cuts)
+            print(f"loaded {len(cuts) if hasattr(cuts, '__len__') else '?'} cuts from {p}")
+        return sessions
+
+    def _pause_items(self, min_chunk_seconds: float):
+        """mt-asr chunking: split at pauses > 2 s, long groups split at max_chunk_duration
+        (turns crossing a boundary are dropped when the manifest has no word alignments)."""
         base = MT_AMI_Activity_Dataset(self.manifest_paths, audio_root=self.audio_root, fps=self.fps,
                                        chunk_seconds=self.max_chunk_duration,
                                        max_speakers=self.max_speakers)
         self._sessions = base.sessions
         ex = [e for e in base.examples if e.chunk.end - e.chunk.start >= min_chunk_seconds]
-        self.stats = dict(base.stats)
-        self.stats["dropped_short_chunks"] = len(base.examples) - len(ex)
-        self.stats["examples"] = len(ex)
-
-        T = self.num_frames
-        seg: List[Tuple[int, int, int]] = []
-        ptr = [0]
+        stats = dict(base.stats)
+        stats["dropped_short_chunks"] = len(base.examples) - len(ex)
+        T, items = self.num_frames, []
         for e in ex:
             c = e.chunk
             pos = {spk: r for r, spk in enumerate(e.speakers)}
@@ -1052,20 +1069,81 @@ class AudioActivityDataset(torch.utils.data.Dataset):
                 b = min(T, int(round((turn.end - c.start) * self.fps)))
                 if b > a:
                     rows[pos[turn.speaker]].append((a, b))
+            items.append((c.session_index, c.start, c.end, c.id, rows))
+        return items, stats
+
+    def _window_items(self, min_chunk_seconds: float):
+        """Fixed windows: max_chunk_duration long, one every chunk_shift seconds (e.g. 60 s / 30 s
+        -> 50% overlap); the last window ends exactly at the session end, sessions shorter than a
+        window give one window. Every turn is clipped to the window (no alignments needed, nothing
+        dropped); silence stays in. Speakers ranked by speech inside the window, top max_speakers
+        kept. Times are on the same timeline as the pause chunker (audio offset = t - cut.start)."""
+        self._sessions = self._load_sessions()
+        W, H, fps, T = self.max_chunk_duration, self.chunk_shift, self.fps, self.num_frames
+        stats: Dict[str, int] = defaultdict(int)
+        items = []
+        for si, cut in enumerate(self._sessions):
+            s0, dur = float(cut.start), float(cut.duration)
+            sid = str(getattr(cut.recording, "id", cut.id))
+            turns = [(float(sp.start), float(sp.start) + float(sp.duration), str(sp.speaker))
+                     for sp in cut.supervisions if sp.speaker is not None]
+            if dur <= W:
+                offsets = [0.0]
+            else:
+                offsets = [k * H for k in range(int((dur - W) // H) + 1)]
+                if offsets[-1] + W < dur - 1e-3:
+                    offsets.append(dur - W)                      # flush with the session end
+            for o in offsets:
+                a, b = s0 + o, min(s0 + o + W, s0 + dur)
+                stats["chunks"] += 1
+                if b - a < min_chunk_seconds:
+                    stats["dropped_short_chunks"] += 1
+                    continue
+                per_spk: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+                speech: Dict[str, float] = defaultdict(float)
+                for ts, te, spk in turns:
+                    cs, ce = max(ts, a), min(te, b)
+                    if ce <= cs:
+                        continue
+                    fa = max(0, int(round((cs - a) * fps)))
+                    fb = min(T, int(round((ce - a) * fps)))
+                    if fb > fa:
+                        per_spk[spk].append((fa, fb))
+                        speech[spk] += ce - cs
+                ranked = sorted(speech, key=lambda k: (-speech[k], k))
+                kept = ranked[: self.max_speakers]
+                stats["dropped_speakers_cap"] += len(ranked) - len(kept)
+                stats[f"chunks_with_{len(kept)}_spk"] += 1
+                items.append((si, a, b, f"{sid}_{round(a * 16000)}-{round(b * 16000)}",
+                              [per_spk[k] for k in kept]))
+        stats["sessions"] = len(self._sessions)
+        return items, dict(stats)
+
+    def _build_index(self, min_chunk_seconds: float) -> None:
+        if self.chunking == "window":
+            items, self.stats = self._window_items(min_chunk_seconds)
+        else:
+            items, self.stats = self._pause_items(min_chunk_seconds)
+        self.stats["examples"] = len(items)
+        self.stats["hours"] = round(sum(b - a for _, a, b, _, _ in items) / 3600, 2)
+
+        seg: List[Tuple[int, int, int]] = []
+        ptr = [0]
+        for _, _, _, _, rows in items:
             # same order as _order_rows_by_onset: by first active frame, ties by row; silent rows last
             order = sorted((min(a for a, _ in r), r_i) for r_i, r in enumerate(rows) if r)
             for new_row, (_, r_i) in enumerate(order):
                 seg.extend((new_row, a, b) for a, b in rows[r_i])
             ptr.append(len(seg))
 
-        self.ex_sess = np.array([e.chunk.session_index for e in ex], dtype=np.int64)
-        self.ex_start = np.array([e.chunk.start for e in ex], dtype=np.float64)
-        self.ex_end = np.array([e.chunk.end for e in ex], dtype=np.float64)
+        self.ex_sess = np.array([it[0] for it in items], dtype=np.int64)
+        self.ex_start = np.array([it[1] for it in items], dtype=np.float64)
+        self.ex_end = np.array([it[2] for it in items], dtype=np.float64)
         self.seg = np.asarray(seg, dtype=np.int32).reshape(-1, 3)
         self.seg_ptr = np.asarray(ptr, dtype=np.int64)
         self.session_ids = np.array([str(getattr(x.recording, "id", x.id)) for x in self._sessions])
-        # audio-cache keys (same formulas as before -> existing caches are reused)
-        joined = "\n".join(e.chunk.id for e in ex)
+        # audio-cache keys (same formulas as before -> existing pause-mode caches are reused)
+        joined = "\n".join(it[3] for it in items)
         single_channel = all(int(getattr(x, "num_channels", 1) or 1) == 1 for x in self._sessions)
         legacy = hashlib.md5(joined.encode()).hexdigest()              # _faster.py (channel mean)
         self.cache_keys = {m: hashlib.md5((joined + f"|mono={m}").encode()).hexdigest()
@@ -1092,12 +1170,7 @@ class AudioActivityDataset(torch.utils.data.Dataset):
     def sessions(self):
         """lhotse cuts, loaded on first use only (same order as when the index was built)."""
         if self._sessions is None:
-            sessions = []
-            for p in self.manifest_paths:
-                cuts = CutSet.from_file(p)
-                if self.audio_root:
-                    cuts = cuts.with_recording_path_prefix(Path(self.audio_root))
-                sessions.extend(cuts)
+            sessions = self._load_sessions()
             if len(sessions) != len(self.session_ids):
                 raise RuntimeError("manifests changed since the chunk index was built; delete the index")
             self._sessions = sessions
@@ -1241,7 +1314,9 @@ class DiarData(L.LightningDataModule):
                  prefetch_factor: int = 4, val_num_workers: Optional[int] = None,
                  cache_dir: Optional[str] = None, cache_workers: int = 16, mono: str = "ch0",
                  sim_val_manifests: Optional[Sequence[str]] = None,
-                 augmentor: Optional["Augmentor"] = None, index_dir: Optional[str] = None):
+                 augmentor: Optional["Augmentor"] = None, index_dir: Optional[str] = None,
+                 chunking: str = "window", chunk_shift: Optional[float] = None,
+                 val_chunk_shift: Optional[float] = None):
         super().__init__()
         self.batch_size = batch_size
         self.num_workers = num_workers
@@ -1249,15 +1324,17 @@ class DiarData(L.LightningDataModule):
         self.prefetch_factor = prefetch_factor
         common = dict(tokenizer=tokenizer, audio_root=audio_root, sample_rate=sample_rate, fps=fps,
                       max_chunk_duration=max_chunk_duration, max_speakers=max_speakers,
-                      min_chunk_seconds=min_chunk_seconds, mono=mono, index_dir=index_dir)
-        self.train_dataset = AudioActivityDataset(train_manifests, **common)
+                      min_chunk_seconds=min_chunk_seconds, mono=mono, index_dir=index_dir,
+                      chunking=chunking)
+        val_shift = chunk_shift if val_chunk_shift is None else val_chunk_shift
+        self.train_dataset = AudioActivityDataset(train_manifests, chunk_shift=chunk_shift, **common)
         print("train stats:", dict(self.train_dataset.stats))
-        self.val_dataset = AudioActivityDataset(val_manifests, **common)
+        self.val_dataset = AudioActivityDataset(val_manifests, chunk_shift=val_shift, **common)
         print("val stats:", dict(self.val_dataset.stats))
         # optional held-out simulated val set (dataloader_idx 1, logged with a "sim_" prefix)
         self.sim_val_dataset = None
         if sim_val_manifests:
-            self.sim_val_dataset = AudioActivityDataset(sim_val_manifests, **common)
+            self.sim_val_dataset = AudioActivityDataset(sim_val_manifests, chunk_shift=val_shift, **common)
             print("sim val stats:", dict(self.sim_val_dataset.stats))
         if cache_dir:
             sets = [("train", self.train_dataset), ("val", self.val_dataset)]
@@ -1931,7 +2008,9 @@ if __name__ == "__main__":
     # Audio cache: put it on a FAST LOCAL disk (NVMe), never on a network mount like /kaggle/input.
     # ~173 MB per hour of audio (24 kHz float16). Built once (first launch), reused by stage 2.
     # None = old behaviour (decode every sample on the fly; slow).
-    AUDIO_CACHE = str(OUT_ROOT / "audio_cache")
+    # Separate folder per chunking setup, so switching does not overwrite another cache
+    # ("audio_cache" = the 30 s pause-chunked cache of earlier runs).
+    AUDIO_CACHE = str(OUT_ROOT / "audio_cache_win60_shift30")
     CACHE_WORKERS = 16                 # processes used to build the cache (one session per process)
     # Chunk index + RIR/noise header scans, built on the first launch and reloaded afterwards
     # (skips re-parsing the lhotse manifests and re-chunking ~400k mixtures at every start).
@@ -1939,7 +2018,15 @@ if __name__ == "__main__":
 
     # Data
     SAMPLE_RATE = 16000                # processing rate; resampled to 24 kHz for the tokenizers
-    MAX_CHUNK_DURATION = 30.0          # training chunk length (mt-asr chunking); inference is unlimited
+    # Chunking: "window" = fixed windows of MAX_CHUNK_DURATION s, one every CHUNK_SHIFT s
+    # (60 / 30 -> 50% overlap; turns are clipped, nothing dropped, silence kept);
+    # "pause" = mt-asr chunking (split at pauses > 2 s, MAX_CHUNK_DURATION is only a cap).
+    # Changing any of these rebuilds the chunk index and the audio cache (new chunks): point
+    # AUDIO_CACHE to a new folder to keep the old cache.
+    CHUNKING = "window"
+    MAX_CHUNK_DURATION = 60.0          # window / max chunk length; inference is unlimited
+    CHUNK_SHIFT = 30.0                 # window start every CHUNK_SHIFT s (window mode)
+    VAL_CHUNK_SHIFT = None             # None = CHUNK_SHIFT; 60.0 = non-overlapping val windows
     MIN_CHUNK_SECONDS = 1.0
     FPS = 100
     MAX_SPEAKERS = 8
@@ -2064,7 +2151,8 @@ if __name__ == "__main__":
                     min_chunk_seconds=MIN_CHUNK_SECONDS, num_workers=NUM_WORKERS,
                     prefetch_factor=PREFETCH_FACTOR, val_num_workers=VAL_NUM_WORKERS,
                     cache_dir=AUDIO_CACHE, cache_workers=CACHE_WORKERS, mono=MONO,
-                    sim_val_manifests=SIM_VAL_MANIFESTS, augmentor=augmentor, index_dir=INDEX_CACHE)
+                    sim_val_manifests=SIM_VAL_MANIFESTS, augmentor=augmentor, index_dir=INDEX_CACHE,
+                    chunking=CHUNKING, chunk_shift=CHUNK_SHIFT, val_chunk_shift=VAL_CHUNK_SHIFT)
     if BENCH_LOADER:
         benchmark_loader(data.train_dataloader(), BENCH_LOADER)
         sys.exit(0)
