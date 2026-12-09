@@ -71,6 +71,6 @@ python vibevoice_diar_train_full.py
 
 ## Third-party code
 
-Everything under `docs/` is reference code from upstream projects and keeps
-its original license: EnCodec (MIT), SNAC (MIT), and the SoundStream
-implementation it was derived from.
+The upstream reference implementations under `docs/` keep their original
+licenses: EnCodec (MIT), SNAC (MIT), and the SoundStream implementation it was
+derived from. `docs/COLAB_CLI_GUIDE.md` is a local guide, not upstream code.
