@@ -20,6 +20,8 @@ Modes
 Usage
     python vibevoice_diar_infer_stb.py meeting.wav --mode streaming --out_dir out/
     python vibevoice_diar_infer_stb.py a.wav b.flac --mode offline --ref_rttm refs/   # + PIT DER
+    python vibevoice_diar_infer_stb.py /data/wavs/ --mode streaming --out_dir out/ --ref_rttm /data/rttm/
+        # every audio file in the directory -> out/<name>.rttm + out/all.rttm (+ corpus DER)
 """
 import argparse
 import json
@@ -675,6 +677,48 @@ def best_shift(hyp: np.ndarray, ref: np.ndarray, max_shift: float = 1.0, step: f
     return best
 
 
+AUDIO_EXTS = (".wav", ".flac", ".ogg", ".mp3", ".sph")      # formats read by soundfile (libsndfile)
+
+
+def collect_audio(inputs: List[str], recursive: bool = False) -> List[Tuple[Path, Path]]:
+    """Files and/or directories -> sorted [(audio path, output name)]. The output name is the path
+    relative to the given directory without the extension (so sub-folders are mirrored in out_dir);
+    for a file given directly it is just its stem."""
+    out, seen = [], set()
+    for x in inputs:
+        p = Path(x)
+        if p.is_dir():
+            found = p.rglob("*") if recursive else p.glob("*")
+            for f in sorted(f for f in found if f.is_file() and f.suffix.lower() in AUDIO_EXTS):
+                rel = f.relative_to(p)
+                item = (f, rel.with_name(f.stem))
+                if f.resolve() not in seen:
+                    seen.add(f.resolve())
+                    out.append(item)
+        elif p.is_file():
+            if p.resolve() not in seen:
+                seen.add(p.resolve())
+                out.append((p, Path(p.stem)))
+        else:
+            print(f"warning: {x} not found, skipped")
+    return out
+
+
+def find_ref(ref: Path, rel: Path, uri: str, n_files: int) -> Optional[Path]:
+    """Reference RTTM for one recording: <ref>/<rel>.rttm or <ref>/<uri>.rttm for a directory;
+    a single RTTM file is used if it has the uri (or if only one recording is scored)."""
+    if ref.is_dir():
+        for c in (ref / rel.parent / f"{uri}.rttm", ref / f"{uri}.rttm"):
+            if c.exists():
+                return c
+        return None
+    if not ref.exists():
+        return None
+    with open(ref) as f:
+        has_uri = any(l.split()[1:2] == [uri] for l in f if l.startswith("SPEAKER"))
+    return ref if has_uri or n_files == 1 else None
+
+
 # ============================================================
 # CLI
 # ============================================================
@@ -724,10 +768,15 @@ if __name__ == "__main__":
 
     # ---------------- inputs / outputs / mode ----------------
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("audio", nargs="+", help="audio file(s)")
+    ap.add_argument("audio", nargs="+", help="audio file(s) and/or directories of audio "
+                    f"({' '.join(AUDIO_EXTS)})")
+    ap.add_argument("--recursive", action="store_true", help="also scan sub-directories "
+                    "(their structure is mirrored in out_dir)")
+    ap.add_argument("--skip_existing", action="store_true", help="skip files whose RTTM exists "
+                    "(resume an interrupted run)")
     ap.add_argument("--mode", choices=("offline", "streaming"), default="streaming")
     ap.add_argument("--out_dir", default="diar_out")
-    ap.add_argument("--ref_rttm", default=None, help="RTTM file or directory of <stem>.rttm: PIT DER")
+    ap.add_argument("--ref_rttm", default=None, help="RTTM file (all recordings) or directory of <name>.rttm: PIT DER")
     ap.add_argument("--save_probs", action="store_true", help="also save activity probabilities (.npy)")
     ap.add_argument("--quiet", action="store_true", help="no per-step streaming log")
     args = ap.parse_args()
@@ -739,48 +788,95 @@ if __name__ == "__main__":
                         lora_r=LORA_R, lora_alpha=LORA_ALPHA,
                         codec_kwargs=dict(max_speakers=MAX_SPEAKERS, latent_dim=LATENT_DIM, n_down=N_DOWN),
                         vibevoice_src=VIBEVOICE_SRC, torch_dtype=TORCH_DTYPE, device=DEVICE)
-    for path in args.audio:
-        uri = Path(path).stem
-        audio = load_audio(path, MONO)
-        dur = len(audio) / SAMPLE_RATE
-        t0 = time.time()
-        if args.mode == "offline":
-            if dur > MAX_CONTEXT:
-                print(f"[offline] {uri}: {dur:.1f} s > {MAX_CONTEXT} s trained window "
-                      "(runs, but outside the training distribution; consider --mode streaming)")
-            probs = engine.run_window(audio)
-        else:
-            sd = STBStreamingDiarizer(engine, CHUNK_LEN, RIGHT_CONTEXT, BUFFER_LEN, MAX_CONTEXT,
-                                      SELECTION, MIN_BLOCKS_PER_SPK, SEED, verbose=not args.quiet)
-            sd.feed(audio)                     # a live source would call feed() per arriving piece
-            probs = sd.flush()
-            r = sd.report()
-            print(f"[streaming/STB] rows re-ordered in {r['steps_permuted']}/{r['steps_matched']} steps "
-                  f"({100 * r['permuted_rate']:.0f}%) | new speakers {r['new_speakers']} | "
-                  f"low-confidence matches {r['low_conf_matches']} | speaking rows without buffer "
-                  f"evidence given an old id {r['no_evidence_matches']} | steps with a speaker "
-                  f"missing from the buffer {r['steps_spk_lost']}")
-        T = max(1, math.ceil(dur * FPS))
-        probs = probs[:, :T]
-        act, segs = postprocess(probs, THRESHOLD, MEDIAN, MIN_DUR, MIN_GAP, MIN_SPK_SPEECH)
-        el = time.time() - t0
-        write_rttm(out_dir / f"{uri}.rttm", uri, segs)
-        with open(out_dir / f"{uri}.json", "w") as f:
-            json.dump({"uri": uri, "mode": args.mode, "duration": round(dur, 2), "segments": segs}, f, indent=1)
-        if args.save_probs:
-            np.save(out_dir / f"{uri}_probs.npy", probs)
-        print(f"\n{uri}: {dur:.1f} s, {act.shape[0]} speakers, {len(segs)} segments, "
-              f"{el:.1f} s ({el / max(dur, 1e-6):.2f} x real time)")
-        for d in segs:
-            print(f"  {d['speaker']}  {d['start']:8.2f}  {d['end']:8.2f}")
-        if args.ref_rttm:
-            ref_path = Path(args.ref_rttm)
-            ref_path = ref_path / f"{uri}.rttm" if ref_path.is_dir() else ref_path
-            ref = read_rttm(ref_path, uri, T)
-            m = pit_der(act, ref)
-            print(f"  PIT DER {100 * m['der']:.2f}% (MS {100 * m['ms']:.2f} FA {100 * m['fa']:.2f} "
-                  f"CS {100 * m['cs']:.2f}) | speakers ref {m['n_ref_spk']} hyp {m['n_hyp_spk']}")
-            sh, der_sh = best_shift(act, ref)
-            print(f"  offset check: best constant shift {sh:+.2f} s (hyp {'late' if sh > 0 else 'early' if sh < 0 else 'aligned'})"
-                  f" -> PIT DER {100 * der_sh:.2f}%")
-    print(f"outputs in {out_dir}")
+    files = collect_audio(args.audio, args.recursive)
+    if not files:
+        sys.exit(f"no audio files ({' '.join(AUDIO_EXTS)}) in {args.audio}")
+    names = [r.name for _, r in files]
+    dup = sorted({u for u in names if names.count(u) > 1})
+    if dup:
+        print(f"warning: same file name in several folders {dup[:5]}: their RTTM uris clash in all.rttm")
+    print(f"{len(files)} audio file(s) -> {out_dir}")
+    tot = dict(ms=0.0, fa=0.0, cs=0.0, ref=0.0, n=0)       # corpus-level DER (reference-time weighted)
+    failed: List[str] = []
+    t_all = time.time()
+    for i, (path, rel) in enumerate(files, 1):
+        uri = rel.name
+        dst = out_dir / rel.parent
+        rttm_path = dst / f"{uri}.rttm"
+        if args.skip_existing and rttm_path.exists():
+            print(f"[{i}/{len(files)}] {uri}: RTTM exists, skipped")
+            continue
+        print(f"\n[{i}/{len(files)}] {path}")
+        try:
+            dst.mkdir(parents=True, exist_ok=True)
+            audio = load_audio(str(path), MONO)
+            dur = len(audio) / SAMPLE_RATE
+            t0 = time.time()
+            if args.mode == "offline":
+                if dur > MAX_CONTEXT:
+                    print(f"[offline] {uri}: {dur:.1f} s > {MAX_CONTEXT} s trained window "
+                          "(runs, but outside the training distribution; consider --mode streaming)")
+                probs = engine.run_window(audio)
+            else:
+                sd = STBStreamingDiarizer(engine, CHUNK_LEN, RIGHT_CONTEXT, BUFFER_LEN, MAX_CONTEXT,
+                                          SELECTION, MIN_BLOCKS_PER_SPK, SEED, verbose=not args.quiet)
+                sd.feed(audio)                     # a live source would call feed() per arriving piece
+                probs = sd.flush()
+                r = sd.report()
+                print(f"[streaming/STB] rows re-ordered in {r['steps_permuted']}/{r['steps_matched']} steps "
+                      f"({100 * r['permuted_rate']:.0f}%) | new speakers {r['new_speakers']} | "
+                      f"low-confidence matches {r['low_conf_matches']} | speaking rows without buffer "
+                      f"evidence given an old id {r['no_evidence_matches']} | steps with a speaker "
+                      f"missing from the buffer {r['steps_spk_lost']}")
+            T = max(1, math.ceil(dur * FPS))
+            probs = probs[:, :T]
+            act, segs = postprocess(probs, THRESHOLD, MEDIAN, MIN_DUR, MIN_GAP, MIN_SPK_SPEECH)
+            el = time.time() - t0
+            write_rttm(rttm_path, uri, segs)
+            with open(dst / f"{uri}.json", "w") as f:
+                json.dump({"uri": uri, "audio": str(path), "mode": args.mode, "duration": round(dur, 2),
+                           "segments": segs}, f, indent=1)
+            if args.save_probs:
+                np.save(dst / f"{uri}_probs.npy", probs)
+            print(f"{uri}: {dur:.1f} s, {act.shape[0]} speakers, {len(segs)} segments, "
+                  f"{el:.1f} s ({el / max(dur, 1e-6):.2f} x real time) -> {rttm_path}")
+            if len(files) == 1:
+                for d in segs:
+                    print(f"  {d['speaker']}  {d['start']:8.2f}  {d['end']:8.2f}")
+            if args.ref_rttm:
+                ref_path = find_ref(Path(args.ref_rttm), rel, uri, len(files))
+                if ref_path is None:
+                    print(f"  no reference RTTM for {uri}")
+                else:
+                    ref = read_rttm(ref_path, uri, T)
+                    m = pit_der(act, ref)
+                    n_ref = float(ref.sum())
+                    for k in ("ms", "fa", "cs"):
+                        tot[k] += m[k] * max(n_ref, 1)
+                    tot["ref"] += max(n_ref, 1)
+                    tot["n"] += 1
+                    print(f"  PIT DER {100 * m['der']:.2f}% (MS {100 * m['ms']:.2f} FA {100 * m['fa']:.2f} "
+                          f"CS {100 * m['cs']:.2f}) | speakers ref {m['n_ref_spk']} hyp {m['n_hyp_spk']}")
+                    sh, der_sh = best_shift(act, ref)
+                    print(f"  offset check: best constant shift {sh:+.2f} s (hyp {'late' if sh > 0 else 'early' if sh < 0 else 'aligned'})"
+                          f" -> PIT DER {100 * der_sh:.2f}%")
+        except Exception as ex:                               # one bad file must not stop the run
+            failed.append(str(path))
+            print(f"  FAILED {path}: {type(ex).__name__}: {ex}")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    # all recordings in one RTTM (for dscore / pyannote.metrics / md-eval), skipped ones included
+    with open(out_dir / "all.rttm", "w") as f:
+        for _, rel in files:
+            p = out_dir / rel.parent / f"{rel.name}.rttm"
+            if p.exists():
+                f.write(p.read_text())
+    print(f"\ndone: {len(files) - len(failed)}/{len(files)} files in {time.time() - t_all:.0f} s")
+    if tot["n"]:
+        print(f"corpus PIT DER over {tot['n']} files: {100 * (tot['ms'] + tot['fa'] + tot['cs']) / tot['ref']:.2f}% "
+              f"(MS {100 * tot['ms'] / tot['ref']:.2f} FA {100 * tot['fa'] / tot['ref']:.2f} "
+              f"CS {100 * tot['cs'] / tot['ref']:.2f}; per-file speaker mapping, no collar)")
+    if failed:
+        print(f"FAILED ({len(failed)}): " + ", ".join(failed))
+    print(f"outputs in {out_dir}: <name>.rttm / <name>.json per file + all.rttm")
