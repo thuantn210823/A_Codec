@@ -35,15 +35,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from vector_quantize_pytorch import ResidualVQ
 
-# ---------------- defaults (same as vibevoice_diar_train_draft_full_v3.py) ----------------
-VIBEVOICE_SRC = "/kaggle/input/datasets/ngcthun/vibevoce-asr-helper/VibeVoice-main"
-MODEL_PATH = "/home/voice/data/voice/voice-models/VibeVoice-ASR-7B"
-QWEN_TOKENIZER = "/home/voice/data/voice/voice-models/Qwen/Qwen2.5-7B"
-CODEC_CKPT = "/kaggle/input/datasets/ngcthun/a-codec-ckpt/ActivityCodecBal-epoch19-vder4.3460.ckpt"
-WEIGHTS = "/kaggle/working/vvdiar_full/stage3_ss/diar_trainable.pt"
-MAX_SPEAKERS, LATENT_DIM, N_Q, CODEBOOK_SIZE, N_DOWN = 8, 64, 4, 1024, 8
-
-SAMPLE_RATE = 16000                # processing rate (as in training); resampled to 24 kHz inside
+# Fixed by the training pipeline / pretrained tokenizers (not settings). Model paths, codec and
+# streaming settings are pinned in the config block under ``if __name__ == "__main__"``.
+SAMPLE_RATE = 16000               # processing rate (as in training); resampled to 24 kHz inside
 FPS = 100                          # activity frames per second
 MODEL_SAMPLE_RATE = 24000          # VibeVoice speech tokenizers
 SPEECH_COMPRESS = 3200             # 24 kHz / 3200 = 7.5 speech tokens per second
@@ -301,36 +295,35 @@ def _strip(state: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
 class DiarEngine:
     """Loads model + codec once; ``run_window`` = one forward window (audio -> activity probs)."""
 
-    def __init__(self, args):
-        if args.vibevoice_src and args.vibevoice_src not in sys.path:
-            sys.path.append(args.vibevoice_src)
+    def __init__(self, model_path: str, tokenizer_path: str, weights: str, codec_ckpt: str,
+                 n_q: int, codebook_size: int, head_hidden: int, lora: bool, lora_r: int,
+                 lora_alpha: int, codec_kwargs: Dict, vibevoice_src: Optional[str] = None,
+                 torch_dtype: torch.dtype = torch.bfloat16, device: str = "cuda:0"):
+        if vibevoice_src and vibevoice_src not in sys.path:
+            sys.path.append(vibevoice_src)
         from vibevoice.modular.modular_vibevoice_text_tokenizer import VibeVoiceASRTextTokenizerFast
-        tok_src = (args.model_path if (Path(args.model_path) / "tokenizer_config.json").exists()
-                   else args.tokenizer)
+        tok_src = model_path if (Path(model_path) / "tokenizer_config.json").exists() else tokenizer_path
         self.prompt = DiarPrompt(VibeVoiceASRTextTokenizerFast.from_pretrained(tok_src))
         self.normalizer = _audio_normalizer()
 
-        state = _strip(torch.load(args.weights, map_location="cpu", weights_only=False))
-        n_q = sum(1 for k in state if k.startswith("act_emb.") and k.endswith(".weight"))
-        K = state["act_emb.0.weight"].shape[0]
-        head_hidden = state["act_heads.0.0.weight"].shape[0] if "act_heads.0.0.weight" in state else 0
-        self.diar = VibeVoiceDiarizer(args.model_path, n_q=n_q, codebook_size=K,
-                                      head_hidden=head_hidden, device=args.device)
-        lora_a = [v for k, v in state.items() if "lora_A" in k]
-        if lora_a:
-            self.diar.enable_lora(r=lora_a[0].shape[0], alpha=args.lora_alpha)
+        self.diar = VibeVoiceDiarizer(model_path, n_q=n_q, codebook_size=codebook_size,
+                                      head_hidden=head_hidden, torch_dtype=torch_dtype, device=device)
+        if lora:
+            self.diar.enable_lora(r=lora_r, alpha=lora_alpha)
+        state = _strip(torch.load(weights, map_location="cpu", weights_only=False))
         missing, unexpected = self.diar.load_state_dict(state, strict=False)
         bad = [k for k in missing if k.startswith("act_") or "lora_" in k]
-        if bad or unexpected:
-            raise RuntimeError(f"weights mismatch: missing {bad[:4]}, unexpected {unexpected[:4]}")
-        if lora_a:
+        if bad or unexpected:      # settings above do not match the trained model
+            raise RuntimeError(f"{weights} does not match N_Q / CODEBOOK_SIZE / HEAD_HIDDEN / LORA "
+                               f"settings: missing {bad[:4]}, unexpected {unexpected[:4]}")
+        if lora:
             self.diar.merge_lora()
         self.diar.eval()
-        print(f"loaded {args.weights}: n_q={n_q} K={K} head_hidden={head_hidden} "
-              f"lora_r={lora_a[0].shape[0] if lora_a else 0}")
+        print(f"loaded {weights}: {sum(k.startswith('act_') for k in state)} act_* tensors, "
+              f"{sum('lora_' in k for k in state)} lora tensors")
 
-        self.codec = load_codec(args.codec, max_speakers=MAX_SPEAKERS, latent_dim=LATENT_DIM,
-                                n_q=n_q, codebook_size=K, n_down=N_DOWN).to(self.diar.device)
+        self.codec = load_codec(codec_ckpt, n_q=n_q, codebook_size=codebook_size,
+                                **codec_kwargs).to(self.diar.device)
         self.n_spk = self.codec.max_speakers
 
     @torch.no_grad()
@@ -630,71 +623,96 @@ def pit_der(hyp: np.ndarray, ref: np.ndarray) -> Dict[str, float]:
 # ============================================================
 # CLI
 # ============================================================
-def main():
+if __name__ == "__main__":
+    # ---------------- config (must match the trained model, as in vibevoice_diar_train_draft_full_v3.py) ----------------
+    MODEL_PATH = "/home/voice/data/voice/voice-models/VibeVoice-ASR-7B"   # local VibeVoice-ASR-7B
+    # tokenizer: taken from MODEL_PATH if it has tokenizer_config.json, else from QWEN_TOKENIZER
+    QWEN_TOKENIZER = "/home/voice/data/voice/voice-models/Qwen/Qwen2.5-7B"
+    VIBEVOICE_SRC = "/kaggle/input/datasets/ngcthun/vibevoce-asr-helper/VibeVoice-main"  # added to sys.path
+    CODEC_CKPT = "/kaggle/input/datasets/ngcthun/a-codec-ckpt/ActivityCodecBal-epoch19-vder4.3460.ckpt"
+    WEIGHTS = "/kaggle/working/vvdiar_full/stage3_ss/diar_trainable.pt"   # diar_trainable.pt or a .ckpt
+    DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
+    TORCH_DTYPE = torch.bfloat16
+
+    # Activity codec (must match CODEC_CKPT)
+    MAX_SPEAKERS = 8
+    LATENT_DIM = 64
+    N_Q = 4
+    CODEBOOK_SIZE = 1024
+    N_DOWN = 8                         # stride 2**N_DOWN frames = 2.56 s
+
+    # Model heads / LoRA (must match WEIGHTS)
+    HEAD_HIDDEN = 0                    # 0 = linear heads; e.g. 1024 = per-codebook MLP
+    LORA = True                        # False for stage-1 weights (no LoRA)
+    LORA_R, LORA_ALPHA = 32, 64
+
+    # Audio
+    MONO = "ch0"                       # multi-channel -> "ch0" (first mic, as in training) or "mean"
+    MAX_CONTEXT = 60.0                 # trained window length (s)
+
+    # Streaming (seconds; rounded to 0.4 s blocks). Nemotron "very high latency" config
+    # (chunk 340 / right ctx 40 / FIFO 40 / update 300 frames of 80 ms), speaker cache enlarged to
+    # fit 8 speakers: 26.4 s // 8 = 3.2 s each = 2.8 s speech quota + 0.4 s silence (NeMo's
+    # spkcache_len_per_spk; fewer speakers share the rest) -> 60 s input = trained window.
+    CHUNK_LEN = 27.2
+    RIGHT_CONTEXT = 3.2                # predicted, then discarded (latency = CHUNK_LEN + RIGHT_CONTEXT)
+    FIFO_LEN = 3.2
+    SPKCACHE_LEN = 26.4
+    SPKCACHE_UPDATE_PERIOD = 24.0
+    # speaker-cache compression (NeMo SortformerModules defaults)
+    SIL_BLOCKS_PER_SPK = 1             # 0.4 s silence after each cached speaker
+    PRED_SCORE_THRESHOLD = 0.25        # probability clamp in the cache scores
+    SCORES_BOOST_LATEST = 0.05         # bonus for newly popped blocks
+    SIL_THRESHOLD = 0.2                # silence block: every speaker below this
+    STRONG_BOOST_RATE = 0.75
+    WEAK_BOOST_RATE = 1.5
+    MIN_POS_SCORES_RATE = 0.5
+
+    # Post-processing
+    THRESHOLD = 0.5                    # speaker active if prob > THRESHOLD (= logits > 0 in validation)
+    MEDIAN = 1                         # median filter width in frames (1 = off)
+    MIN_DUR = 0.1                      # drop segments shorter than this (s)
+    MIN_GAP = 0.1                      # fill gaps shorter than this (s)
+    MIN_SPK_SPEECH = 0.5               # drop speakers with less total speech (s)
+
+    # ---------------- inputs / outputs / mode ----------------
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("audio", nargs="+", help="audio file(s)")
     ap.add_argument("--mode", choices=("offline", "streaming"), default="streaming")
     ap.add_argument("--out_dir", default="diar_out")
-    ap.add_argument("--weights", default=WEIGHTS, help="diar_trainable.pt or a Lightning .ckpt")
-    ap.add_argument("--codec", default=CODEC_CKPT)
-    ap.add_argument("--model_path", default=MODEL_PATH)
-    ap.add_argument("--tokenizer", default=QWEN_TOKENIZER, help="used if model_path has no tokenizer")
-    ap.add_argument("--vibevoice_src", default=VIBEVOICE_SRC, help="VibeVoice repo added to sys.path")
-    ap.add_argument("--lora_alpha", type=int, default=64)
-    ap.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
-    ap.add_argument("--mono", choices=("ch0", "mean"), default="ch0")
-    # streaming (seconds; rounded to 0.4 s blocks). Defaults: Nemotron "very high latency",
-    # speaker cache enlarged to fit 8 speakers (26.4 s // 8 = 3.2 s each = 2.8 s speech quota + 0.4 s
-    # silence, as NeMo's spkcache_len_per_spk; fewer speakers share the rest) -> 60 s input = trained window
-    ap.add_argument("--chunk_len", type=float, default=27.2)
-    ap.add_argument("--right_context", type=float, default=3.2)
-    ap.add_argument("--fifo_len", type=float, default=3.2)
-    ap.add_argument("--spkcache_len", type=float, default=26.4)
-    ap.add_argument("--spkcache_update_period", type=float, default=24.0)
-    ap.add_argument("--max_context", type=float, default=60.0)
-    ap.add_argument("--sil_blocks_per_spk", type=int, default=1)
-    ap.add_argument("--pred_score_threshold", type=float, default=0.25)
-    ap.add_argument("--scores_boost_latest", type=float, default=0.05)
-    ap.add_argument("--sil_threshold", type=float, default=0.2)
-    ap.add_argument("--strong_boost_rate", type=float, default=0.75)
-    ap.add_argument("--weak_boost_rate", type=float, default=1.5)
-    ap.add_argument("--min_pos_scores_rate", type=float, default=0.5)
-    ap.add_argument("--quiet", action="store_true", help="no per-step streaming log")
-    # post-processing / output
-    ap.add_argument("--threshold", type=float, default=0.5)
-    ap.add_argument("--median", type=int, default=1, help="median filter width in frames (1 = off)")
-    ap.add_argument("--min_dur", type=float, default=0.1)
-    ap.add_argument("--min_gap", type=float, default=0.1)
-    ap.add_argument("--min_spk_speech", type=float, default=0.5)
-    ap.add_argument("--save_probs", action="store_true")
     ap.add_argument("--ref_rttm", default=None, help="RTTM file or directory of <stem>.rttm: PIT DER")
+    ap.add_argument("--save_probs", action="store_true", help="also save activity probabilities (.npy)")
+    ap.add_argument("--quiet", action="store_true", help="no per-step streaming log")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    engine = DiarEngine(args)
+    engine = DiarEngine(MODEL_PATH, QWEN_TOKENIZER, WEIGHTS, CODEC_CKPT, n_q=N_Q,
+                        codebook_size=CODEBOOK_SIZE, head_hidden=HEAD_HIDDEN, lora=LORA,
+                        lora_r=LORA_R, lora_alpha=LORA_ALPHA,
+                        codec_kwargs=dict(max_speakers=MAX_SPEAKERS, latent_dim=LATENT_DIM, n_down=N_DOWN),
+                        vibevoice_src=VIBEVOICE_SRC, torch_dtype=TORCH_DTYPE, device=DEVICE)
     for path in args.audio:
         uri = Path(path).stem
-        audio = load_audio(path, args.mono)
+        audio = load_audio(path, MONO)
         dur = len(audio) / SAMPLE_RATE
         t0 = time.time()
         if args.mode == "offline":
-            if dur > args.max_context:
-                print(f"[offline] {uri}: {dur:.1f} s > {args.max_context} s trained window "
+            if dur > MAX_CONTEXT:
+                print(f"[offline] {uri}: {dur:.1f} s > {MAX_CONTEXT} s trained window "
                       "(runs, but outside the training distribution; consider --mode streaming)")
             probs = engine.run_window(audio)
         else:
-            sd = StreamingDiarizer(engine, args.chunk_len, args.right_context, args.fifo_len,
-                                   args.spkcache_len, args.spkcache_update_period, args.max_context,
-                                   args.sil_blocks_per_spk, args.pred_score_threshold,
-                                   args.scores_boost_latest, args.sil_threshold, args.strong_boost_rate,
-                                   args.weak_boost_rate, args.min_pos_scores_rate, verbose=not args.quiet)
+            sd = StreamingDiarizer(engine, CHUNK_LEN, RIGHT_CONTEXT, FIFO_LEN, SPKCACHE_LEN,
+                                   SPKCACHE_UPDATE_PERIOD, MAX_CONTEXT, SIL_BLOCKS_PER_SPK,
+                                   PRED_SCORE_THRESHOLD, SCORES_BOOST_LATEST, SIL_THRESHOLD,
+                                   STRONG_BOOST_RATE, WEAK_BOOST_RATE, MIN_POS_SCORES_RATE,
+                                   verbose=not args.quiet)
             sd.feed(audio)                     # a live source would call feed() per arriving piece
             probs = sd.flush()
         T = max(1, math.ceil(dur * FPS))
         probs = probs[:, :T]
-        act, segs = postprocess(probs, args.threshold, args.median, args.min_dur, args.min_gap,
-                                args.min_spk_speech)
+        act, segs = postprocess(probs, THRESHOLD, MEDIAN, MIN_DUR, MIN_GAP, MIN_SPK_SPEECH)
         el = time.time() - t0
         write_rttm(out_dir / f"{uri}.rttm", uri, segs)
         with open(out_dir / f"{uri}.json", "w") as f:
@@ -713,7 +731,3 @@ def main():
             print(f"  PIT DER {100 * m['der']:.2f}% (MS {100 * m['ms']:.2f} FA {100 * m['fa']:.2f} "
                   f"CS {100 * m['cs']:.2f}) | speakers ref {m['n_ref_spk']} hyp {m['n_hyp_spk']}")
     print(f"outputs in {out_dir}")
-
-
-if __name__ == "__main__":
-    main()
