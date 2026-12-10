@@ -1,0 +1,59 @@
+# ===== 원격 제외 (로컬만 유지) =====
+# results: ignore artifacts; allow benchmark markdown under results/
+results/*
+!results/*.md
+CHANGELOG.md
+sortformer_autoresearch/
+
+# scripts: tracked utilities only
+scripts/*
+!scripts/sentence_level_multispeaker_simulator.py
+!scripts/inference.py
+!scripts/extend_output_layer.py
+
+# ===== 데이터 (대용량) =====
+data/*
+!data/multispeaker_session.wav
+!data/multispeaker_session.rttm
+synthetic_data/
+output/
+temp/
+test/
+
+# ===== 모델 (대용량) =====
+*.nemo
+*.ckpt
+*.pt
+*.pth
+models/
+diar_streaming_sortformer_4spk-v2.1/
+
+# ===== 외부 프로젝트 (업로드 제외) =====
+mago-speaker-diarization/
+NeMo/
+
+# ===== Python =====
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+
+# ===== 로그 =====
+*.log
+nohup.out
+
+# ===== IDE / OS =====
+.idea/
+.vscode/
+.DS_Store
+
+# ===== 트레이닝 산출물 (설정만 올림) =====
+streaming_sortformer_diar_train/**/events.out.tfevents.*
+streaming_sortformer_diar_train/**/cmd-args.log
+streaming_sortformer_diar_train/**/nemo_*.txt
+streaming_sortformer_diar_train/**/lightning_logs.txt
+streaming_sortformer_diar_train/**/run_*/

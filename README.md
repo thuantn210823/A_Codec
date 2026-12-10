@@ -16,9 +16,11 @@ VibeVoice-ASR pipeline that emits activity-codec tokens.
 | `A_codec_train.py` | Multi-speaker speech-activity codec (conv AE + RVQ) over `(max_speakers, T)` activity grids from AMI/NOTSOFAR Lhotse cuts or a turn-taking simulator. |
 | `A_codec_train_balanced.py` | Same model plus difficulty-balanced training: frame-level DER by difficulty/speaker count, difficulty-weighted sampling, MixAugment, boundary-weighted/focal losses, curriculum stages. |
 | `vibevoice_diar_train*.py` | VibeVoice-ASR speaker diarization emitting activity-codec tokens; `_full` variants use bf16 two-stage training (frozen backbone + heads, then LoRA), `_draft*` are notebook (`%%writefile`) snapshots. |
+| `vibevoice_diar_infer.py` | Inference for the trained diarizer: offline (whole recording) and streaming (Sortformer-style speaker cache + FIFO). |
 | `docs/SoundStream-main/` | Reference SoundStream implementation (architecture and original training loop). |
 | `docs/encodec-main/` | Reference EnCodec implementation from Meta. |
 | `docs/snac-main/` | Reference SNAC implementation. |
+| `docs/Ultra-Sortformer-main/` | Reference Ultra-Sortformer (extends NVIDIA Sortformer to N speakers via SVD-orthogonal head growth + split-LR fine-tuning). |
 
 ## Requirements
 
@@ -72,5 +74,6 @@ python vibevoice_diar_train_full.py
 ## Third-party code
 
 The upstream reference implementations under `docs/` keep their original
-licenses: EnCodec (MIT), SNAC (MIT), and the SoundStream implementation it was
-derived from. `docs/COLAB_CLI_GUIDE.md` is a local guide, not upstream code.
+licenses: EnCodec (MIT), SNAC (MIT), Ultra-Sortformer (Apache-2.0), and the
+SoundStream implementation it was derived from. `docs/COLAB_CLI_GUIDE.md` is a
+local guide, not upstream code.
