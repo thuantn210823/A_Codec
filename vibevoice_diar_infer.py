@@ -396,11 +396,15 @@ class StreamingDiarizer:
         self.buf = np.zeros(0, np.float32)
         self.pos = 0                                       # start sample of the next chunk
         self.cache_idx, self.cache_p = np.zeros(0, np.int64), np.zeros((0, self.S), np.float32)
+        self.cache_spk = np.zeros(0, np.int64)             # diagnostics: speaker each cached block stands for
         self.fifo_idx, self.fifo_p = np.zeros(0, np.int64), np.zeros((0, self.S), np.float32)
         self.compressed = False                            # cache preds frozen after 1st compression
         self.sil_start, self.sil_rms = None, float("inf")
+        self._viol: List[str] = []
         self.out: List[np.ndarray] = []
         self.n_steps = 0
+        self.diag = dict(steps_checked=0, steps_order_broken=0, cached_spk_checked=0, cached_spk_wrong_row=0,
+                         cached_spk_missed=0, fifo_blocks=0, fifo_flips=0)
 
     # ---------------- public API ----------------
     def feed(self, audio: np.ndarray) -> np.ndarray:
@@ -451,6 +455,7 @@ class StreamingDiarizer:
         n_chunk_b = (c1 - c0) // B
         nb = min(nc + nf + n_chunk_b, probs.shape[1] // FRAMES_PER_BLOCK)
         bp = probs[:, :nb * FRAMES_PER_BLOCK].reshape(self.S, nb, FRAMES_PER_BLOCK).mean(-1).T
+        self._check_order(bp, nc, nf)
         if not self.compressed:                                             # NeMo: preds[:, :spkcache_len]
             self.cache_p = bp[:nc].copy()
         self.fifo_p = bp[nc:nc + nf].copy()                                 # NeMo: fifo_preds refresh
@@ -470,11 +475,12 @@ class StreamingDiarizer:
                 n_old = len(self.cache_idx)
                 idx = np.concatenate([self.cache_idx, pop_idx])
                 p = np.concatenate([self.cache_p, pop_p])
+                spk = np.concatenate([self.cache_spk, self._single_speaker(pop_p)])
                 if len(idx) > self.cache_b:
-                    self.cache_idx, self.cache_p = self._compress(idx, p, n_old)
+                    self.cache_idx, self.cache_p, self.cache_spk = self._compress(idx, p, n_old)
                     self.compressed = True
                 else:
-                    self.cache_idx, self.cache_p = idx, p
+                    self.cache_idx, self.cache_p, self.cache_spk = idx, p, spk
         if self.verbose:
             self._log(c0, c1)
 
@@ -520,25 +526,66 @@ class StreamingDiarizer:
         k_audio = min(k_audio, int(np.isfinite(flat).sum()))
         sel = np.sort(np.argpartition(-flat, k_audio - 1)[:k_audio]) if k_audio > 0 else np.zeros(0, int)
         spk, row = sel // n, sel % n
-        new_idx, new_p = [], []
+        new_idx, new_p, new_spk = [], [], []
         for s in range(S):
             rows = row[spk == s]
             if len(rows) == 0:
                 continue                      # NeMo pads absent speakers with silence; skipped here
             new_idx.append(idx[rows])
             new_p.append(p[rows])
+            new_spk.append(np.full(len(rows), s, np.int64))
             new_idx.append(np.full(self.sil_per_spk, -1, np.int64))        # silence after each speaker
             new_p.append(np.zeros((self.sil_per_spk, S), np.float32))
+            new_spk.append(np.full(self.sil_per_spk, -1, np.int64))
         if not new_idx:
-            return np.zeros(0, np.int64), np.zeros((0, S), np.float32)
-        return np.concatenate(new_idx), np.concatenate(new_p).astype(np.float32)
+            return np.zeros(0, np.int64), np.zeros((0, S), np.float32), np.zeros(0, np.int64)
+        return (np.concatenate(new_idx), np.concatenate(new_p).astype(np.float32),
+                np.concatenate(new_spk))
+
+    # ---------------- diagnostics (do not change the output) ----------------
+    @staticmethod
+    def _single_speaker(p: np.ndarray) -> np.ndarray:
+        """Per block: the speaker index if exactly one speaker is active (> 0.5), else -1."""
+        act = p > 0.5
+        return np.where(act.sum(1) == 1, act.argmax(1), -1).astype(np.int64)
+
+    def _check_order(self, bp: np.ndarray, nc: int, nf: int):
+        """Does this pass keep the speaker order? Arrival-order tracking needs, for every cached
+        speaker k, output row k to be the active row on k's cached audio. FIFO: does a block's
+        single speaker stay the same between the pass that labelled it and this one?"""
+        d, viol = self.diag, []
+        if nc:
+            cp, lab = bp[:nc], self.cache_spk
+            for k in np.unique(lab[lab >= 0]):
+                m = cp[lab == k].mean(0)
+                d["cached_spk_checked"] += 1
+                if m.max() <= 0.5:
+                    d["cached_spk_missed"] += 1
+                    viol.append(f"spk{k}:missed")
+                elif m[k] <= 0.5:              # row k silent on k's audio (ties with overlap are fine)
+                    d["cached_spk_wrong_row"] += 1
+                    viol.append(f"spk{k}->row{int(m.argmax())}")
+            d["steps_checked"] += 1
+            d["steps_order_broken"] += bool(viol)
+        if nf:
+            old, new = self._single_speaker(self.fifo_p), self._single_speaker(bp[nc:nc + nf])
+            m = old >= 0
+            d["fifo_blocks"] += int(m.sum())
+            d["fifo_flips"] += int((new[m] != old[m]).sum())
+        self._viol = viol
+
+    def report(self) -> Dict[str, float]:
+        d = dict(self.diag)
+        d["order_broken_rate"] = d["steps_order_broken"] / max(d["steps_checked"], 1)
+        d["fifo_flip_rate"] = d["fifo_flips"] / max(d["fifo_blocks"], 1)
+        return d
 
     def _log(self, c0: int, c1: int):
         a = (self.cache_p > 0.5) & (self.cache_idx[:, None] >= 0)
         per_spk = " ".join(f"{s}:{a[:, s].sum() * BLOCK_SEC:.1f}" for s in range(self.S) if a[:, s].any())
         print(f"[step {self.n_steps}] chunk {c0 / SAMPLE_RATE:7.1f}-{c1 / SAMPLE_RATE:7.1f} s | cache "
               f"{len(self.cache_idx) * BLOCK_SEC:4.1f} s | fifo {len(self.fifo_idx) * BLOCK_SEC:4.1f} s | "
-              f"cached s/spk {per_spk or '-'}")
+              f"cached s/spk {per_spk or '-'} | order {'OK' if not self._viol else ' '.join(self._viol)}")
 
 
 # ============================================================
@@ -618,6 +665,26 @@ def pit_der(hyp: np.ndarray, ref: np.ndarray) -> Dict[str, float]:
     tot = max(int(n_ref.sum()), 1)
     return {"der": (ms + fa + cs) / tot, "ms": ms / tot, "fa": fa / tot, "cs": cs / tot,
             "n_ref_spk": int(ref.any(1).sum()), "n_hyp_spk": int(hyp.any(1).sum())}
+
+
+def best_shift(hyp: np.ndarray, ref: np.ndarray, max_shift: float = 1.0, step: float = 0.05):
+    """Constant time offset check: PIT DER of hyp shifted by -max_shift..+max_shift seconds.
+    Returns (best shift in s, DER at that shift); > 0 means the hypothesis is late."""
+    T = ref.shape[1]
+    best = (0.0, pit_der(hyp, ref)["der"])
+    for k in range(-int(round(max_shift / step)), int(round(max_shift / step)) + 1):
+        sh = int(round(k * step * FPS))
+        if sh == 0:
+            continue
+        h = np.zeros_like(hyp)
+        if sh > 0:                         # hypothesis late -> move it earlier
+            h[:, :T - sh] = hyp[:, sh:T]
+        else:
+            h[:, -sh:] = hyp[:, :T + sh]
+        der = pit_der(h, ref)["der"]
+        if der < best[1]:
+            best = (sh / FPS, der)
+    return best
 
 
 # ============================================================
@@ -710,6 +777,12 @@ if __name__ == "__main__":
                                    verbose=not args.quiet)
             sd.feed(audio)                     # a live source would call feed() per arriving piece
             probs = sd.flush()
+            r = sd.report()
+            print(f"[streaming] order broken in {r['steps_order_broken']}/{r['steps_checked']} steps "
+                  f"({100 * r['order_broken_rate']:.0f}%): cached speaker in the wrong row "
+                  f"{r['cached_spk_wrong_row']}, missed {r['cached_spk_missed']} (of {r['cached_spk_checked']}) | "
+                  f"FIFO speaker flips {r['fifo_flips']}/{r['fifo_blocks']} blocks "
+                  f"({100 * r['fifo_flip_rate']:.0f}%)")
         T = max(1, math.ceil(dur * FPS))
         probs = probs[:, :T]
         act, segs = postprocess(probs, THRESHOLD, MEDIAN, MIN_DUR, MIN_GAP, MIN_SPK_SPEECH)
@@ -730,4 +803,7 @@ if __name__ == "__main__":
             m = pit_der(act, ref)
             print(f"  PIT DER {100 * m['der']:.2f}% (MS {100 * m['ms']:.2f} FA {100 * m['fa']:.2f} "
                   f"CS {100 * m['cs']:.2f}) | speakers ref {m['n_ref_spk']} hyp {m['n_hyp_spk']}")
+            sh, der_sh = best_shift(act, ref)
+            print(f"  offset check: best constant shift {sh:+.2f} s (hyp {'late' if sh > 0 else 'early' if sh < 0 else 'aligned'})"
+                  f" -> PIT DER {100 * der_sh:.2f}%")
     print(f"outputs in {out_dir}")
