@@ -17,6 +17,7 @@ VibeVoice-ASR pipeline that emits activity-codec tokens.
 | `A_codec_train_balanced.py` | Same model plus difficulty-balanced training: frame-level DER by difficulty/speaker count, difficulty-weighted sampling, MixAugment, boundary-weighted/focal losses, curriculum stages. |
 | `vibevoice_diar_train*.py` | VibeVoice-ASR speaker diarization emitting activity-codec tokens; `_full` variants use bf16 two-stage training (frozen backbone + heads, then LoRA), `_draft*` are notebook (`%%writefile`) snapshots. |
 | `vibevoice_diar_infer*.py` | Inference for the trained diarizer: offline + streaming variants (Sortformer-style speaker cache/FIFO, and a speaker-tracing buffer / STB). |
+| `diar_to_audacity.py` | Convert diarization RTTM/JSON hypotheses to Audacity label tracks, aligning speaker labels across hypotheses (recording + overlap matching). |
 | `docs/SoundStream-main/` | Reference SoundStream implementation (architecture and original training loop). |
 | `docs/encodec-main/` | Reference EnCodec implementation from Meta. |
 | `docs/snac-main/` | Reference SNAC implementation. |
