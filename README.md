@@ -16,7 +16,8 @@ VibeVoice-ASR pipeline that emits activity-codec tokens.
 | `A_codec_train.py` | Multi-speaker speech-activity codec (conv AE + RVQ) over `(max_speakers, T)` activity grids from AMI/NOTSOFAR Lhotse cuts or a turn-taking simulator. |
 | `A_codec_train_balanced.py` | Same model plus difficulty-balanced training: frame-level DER by difficulty/speaker count, difficulty-weighted sampling, MixAugment, boundary-weighted/focal losses, curriculum stages. |
 | `vibevoice_diar_train*.py` | VibeVoice-ASR speaker diarization emitting activity-codec tokens; `_full` variants use bf16 two-stage training (frozen backbone + heads, then LoRA), `_draft*` are notebook (`%%writefile`) snapshots. |
-| `vibevoice_diar_infer*.py` | Inference for the trained diarizer: offline + streaming variants (Sortformer-style speaker cache/FIFO, and a speaker-tracing buffer / STB). |
+| `vibevoice_diar_infer*.py` | Inference for the trained diarizer: offline + streaming variants (Sortformer-style speaker cache/FIFO, and a speaker-tracing buffer / STB). `_vc` is the EEND-VC pipeline (windowed local diarization → pyannote community-1 embeddings → VBx clustering). |
+| `vibevoice_diar_precache.py` | Data-only part of the `_full_v3` training: builds chunk indexes and audio caches (memory-friendly) without loading the model. |
 | `diar_to_audacity.py` | Convert diarization RTTM/JSON hypotheses to Audacity label tracks, aligning speaker labels across hypotheses (recording + overlap matching). |
 | `docs/SoundStream-main/` | Reference SoundStream implementation (architecture and original training loop). |
 | `docs/encodec-main/` | Reference EnCodec implementation from Meta. |
