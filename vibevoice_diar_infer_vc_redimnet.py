@@ -19,6 +19,9 @@ Needs: torch, torchaudio, numpy, scipy (no pyannote).
 Usage
     python vibevoice_diar_infer_vc_redimnet.py meeting.wav --out_dir out/
     python vibevoice_diar_infer_vc_redimnet.py /data/dev_wavs/ --ref_rttm /data/rttm/ --sweep   # tune
+    python vibevoice_diar_infer_vc_redimnet.py --manifest aishell4_cutset_test.jsonl --audio_root /data \
+        --out_dir out_a4/          # lhotse cuts; DER vs their supervisions (collar 0 and 0.25),
+                                   # results.tsv, ref/all.rttm for md-eval / dscore (lhotse needed)
 """
 import argparse
 import json
@@ -724,8 +727,24 @@ def read_rttm(path: Path, uri: str, T: int) -> np.ndarray:
     return ref
 
 
-def pit_der(hyp: np.ndarray, ref: np.ndarray) -> Dict[str, float]:
-    """Frame DER (no collar) after Hungarian speaker mapping (as vder_pit in training)."""
+def collar_mask(ref: np.ndarray, collar: float) -> np.ndarray:
+    """(T,) frames that are scored: everything except +-collar seconds around every reference
+    speaker-segment boundary (md-eval / dscore no-score collar)."""
+    T = ref.shape[1]
+    keep = np.ones(T, bool)
+    c = int(round(collar * FPS))
+    if c <= 0:
+        return keep
+    for row in ref:
+        for a, b in _runs(row):
+            keep[max(0, a - c):min(T, a + c)] = False
+            keep[max(0, b - c):min(T, b + c)] = False
+    return keep
+
+
+def pit_der(hyp: np.ndarray, ref: np.ndarray, collar: float = 0.0) -> Dict[str, float]:
+    """Frame DER after Hungarian speaker mapping (as vder_pit in training), overlap scored.
+    collar > 0: +-collar s around reference boundaries are not scored (md-eval convention)."""
     from scipy.optimize import linear_sum_assignment
     S = max(hyp.shape[0], ref.shape[0], 1)
     T = ref.shape[1]
@@ -733,6 +752,9 @@ def pit_der(hyp: np.ndarray, ref: np.ndarray) -> Dict[str, float]:
     r = np.zeros((S, T), bool)
     h[:hyp.shape[0]] = hyp[:, :T]
     r[:ref.shape[0]] = ref
+    if collar > 0:
+        keep = collar_mask(ref, collar)
+        h, r = h[:, keep], r[:, keep]
     ov = (h[:, None] & r[None]).sum(-1)
     rows, cols = linear_sum_assignment(-ov)
     ha = np.zeros_like(h)
@@ -744,7 +766,7 @@ def pit_der(hyp: np.ndarray, ref: np.ndarray) -> Dict[str, float]:
     cs = (np.minimum(n_ref, n_sys) - n_cor).sum()
     tot = max(int(n_ref.sum()), 1)
     return {"der": (ms + fa + cs) / tot, "ms": ms / tot, "fa": fa / tot, "cs": cs / tot,
-            "n_ref_spk": int(ref.any(1).sum()), "n_hyp_spk": int(hyp.any(1).sum())}
+            "ref_frames": tot, "n_ref_spk": int(ref.any(1).sum()), "n_hyp_spk": int(hyp.any(1).sum())}
 
 
 def best_shift(hyp: np.ndarray, ref: np.ndarray, max_shift: float = 1.0, step: float = 0.05):
@@ -809,6 +831,58 @@ def find_ref(ref: Path, rel: Path, uri: str, n_files: int) -> Optional[Path]:
     return ref if has_uri or n_files == 1 else None
 
 
+def segments_to_ref(segs: List[Tuple[str, float, float]], T: int) -> np.ndarray:
+    """[(speaker, start s, end s)] -> (speakers, T) bool on the FPS grid (same rounding as read_rttm)."""
+    spks = sorted({s for s, _, _ in segs})
+    ref = np.zeros((len(spks), T), bool)
+    for s, a, b in segs:
+        ref[spks.index(s), max(int(round(a * FPS)), 0):min(int(round(b * FPS)), T)] = True
+    return ref
+
+
+def manifest_items(paths: List[str], audio_root: Optional[str], mono: str = "ch0",
+                   uris: Optional[List[str]] = None, max_cuts: Optional[int] = None) -> List[Dict]:
+    """Lhotse CutSet manifest(s) -> one item per cut, loaded as in training (v3): optional recording
+    path prefix, cut.load_audio() (lhotse handles offsets / truncation), channel 0. The reference
+    is the cut's supervisions (times relative to the cut, clipped to it). Audio is read only when
+    the item is processed, so one session is in memory at a time."""
+    from lhotse import CutSet                                                # only needed for --manifest
+    cuts = []
+    for p in paths:
+        cs = CutSet.from_file(p)
+        if audio_root:
+            cs = cs.with_recording_path_prefix(Path(audio_root))
+        cuts.extend(cs)
+        print(f"loaded {len(cs)} cuts from {p}")
+    rec_ids = [getattr(c, "recording_id", None) for c in cuts]
+    items = []
+    for c in cuts:
+        rid = getattr(c, "recording_id", None)
+        uri = rid if rid is not None and rec_ids.count(rid) == 1 else c.id   # several cuts per recording
+        if uris and uri not in uris and c.id not in uris:
+            continue
+        segs = []
+        for s in c.supervisions:
+            a, b = max(0.0, float(s.start)), min(float(c.duration), float(s.end))
+            if b > a:
+                segs.append((str(s.speaker), a, b))
+        srcs = [s.source for s in c.recording.sources if s.type == "file"] if getattr(c, "recording", None) else []
+
+        def load(c=c, srcs=srcs, mono=mono):
+            for src in srcs:
+                if not Path(src).exists():
+                    raise FileNotFoundError(f"{src} (set MANIFEST_AUDIO_ROOT / --audio_root to the folder "
+                                            "that the manifest paths are relative to)")
+            cc = c.resample(SAMPLE_RATE) if int(c.sampling_rate) != SAMPLE_RATE else c
+            return to_mono(cc.load_audio(), mono)
+
+        items.append(dict(uri=uri, rel=Path(uri), source=srcs[0] if srcs else c.id, load=load, ref_segs=segs,
+                          channels=len(c.channel) if isinstance(getattr(c, "channel", 0), list) else 1))
+        if max_cuts and len(items) >= max_cuts:
+            break
+    return items
+
+
 # ============================================================
 # CLI
 # ============================================================
@@ -859,10 +933,14 @@ if __name__ == "__main__":
     EMB_MIN_SEC = 0.5                  # shorter inputs are repeated up to this length
     # 3. clustering (pyannote AgglomerativeClustering, centroid linkage on unit vectors). The
     # threshold is a euclidean distance between unit vectors: d = sqrt(2 - 2 cos) (0.7045 <-> cos 0.75).
-    # 0.7045 / 12 are pyannote 3.1's values, tuned for ITS embeddings: tune for ReDimNet2 with
-    # --sweep --ref_rttm on dev data (lower = more speakers).
+    # 0.7045 is pyannote 3.1's value, tuned for ITS embeddings: tune for ReDimNet2 with --sweep on
+    # dev data (lower = more speakers).
     AHC_THRESHOLD = 0.7045
-    MIN_CLUSTER_SIZE = 12
+    # clusters with fewer (window, speaker) pairs are merged into the closest large one. pyannote's 12
+    # assumes 10 s windows every 1 s (60 windows / min); we have 4 / min, so 12 swallows speakers who
+    # talk for only a few minutes (AISHELL-4 simulation: 2/4 sessions with the right speaker count at
+    # 12, 4/4 at 1-3)
+    MIN_CLUSTER_SIZE = 3
     AHC_SWEEP = [0.5, 0.6, 0.7, 0.7045, 0.8, 0.9, 1.0, 1.1]
     CONSTRAINED_ASSIGNMENT = True      # 2 local speakers of one window never share a cluster
     # pyannote trains the clustering on (window, speaker) pairs with >= 20% of a 10 s window of solo
@@ -872,28 +950,76 @@ if __name__ == "__main__":
     MIN_SPEAKERS = None                # None = 1 (pyannote default)
     MAX_NUM_SPEAKERS = None            # None = unbounded (pyannote default); --num_speakers overrides both
 
+    # ---------------- evaluation ----------------
+    # lhotse manifests (--manifest): recording paths in the manifest are relative to this folder
+    # (None = as written in the manifest), as AUDIO_ROOT in v3
+    MANIFEST_AUDIO_ROOT = None
+    # DER no-score collars (s). 0 = AISHELL-4 / DiariZen / pyannote protocol; 0.25 = the other common
+    # one. Overlap is always scored; speakers mapped per recording (Hungarian, as md-eval / pyannote).
+    EVAL_COLLARS = (0.0, 0.25)
+
     # ---------------- inputs / outputs ----------------
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("audio", nargs="+", help="audio file(s) and/or directories of audio "
+    ap.add_argument("audio", nargs="*", help="audio file(s) and/or directories of audio "
                     f"({' '.join(AUDIO_EXTS)})")
+    ap.add_argument("--manifest", nargs="+", default=[],
+                    help="lhotse CutSet manifest(s) (.jsonl / .jsonl.gz): one recording per cut, reference = "
+                         "the cut's supervisions (DER always computed)")
+    ap.add_argument("--audio_root", default=None,
+                    help="folder the manifest's recording paths are relative to (default MANIFEST_AUDIO_ROOT)")
+    ap.add_argument("--uri", nargs="+", default=None, help="manifest: only these recording / cut ids")
+    ap.add_argument("--max_cuts", type=int, default=None, help="manifest: only the first N cuts (quick check)")
     ap.add_argument("--out_dir", default="diar_out_vc_redimnet")
-    ap.add_argument("--ref_rttm", default=None, help="RTTM file (all recordings) or directory of <name>.rttm: PIT DER")
+    ap.add_argument("--ref_rttm", default=None,
+                    help="audio files: RTTM file (all recordings) or directory of <name>.rttm, for DER")
     ap.add_argument("--num_speakers", type=int, default=None, help="known number of speakers (oracle count)")
     ap.add_argument("--recursive", action="store_true", help="also scan sub-directories")
-    ap.add_argument("--skip_existing", action="store_true", help="skip files whose RTTM exists")
+    ap.add_argument("--skip_existing", action="store_true",
+                    help="skip recordings whose RTTM exists (their DER is still scored from that RTTM)")
     ap.add_argument("--sweep", action="store_true",
                     help="also cluster with every AHC_SWEEP threshold (embeddings computed once) and report "
-                         "the corpus DER of each (needs --ref_rttm); RTTMs use AHC_THRESHOLD")
+                         "the corpus DER of each; RTTMs use AHC_THRESHOLD")
     ap.add_argument("--save_npz", action="store_true",
                     help="also save local diarization, embeddings, clusters, count (<name>_vc.npz)")
     ap.add_argument("--quiet", action="store_true", help="no per-window progress")
     args = ap.parse_args()
+    if not args.audio and not args.manifest:
+        ap.error("give audio files / directories and/or --manifest")
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    files = collect_audio(args.audio, args.recursive)
-    if not files:
-        sys.exit(f"no audio files ({' '.join(AUDIO_EXTS)}) in {args.audio}")
+
+    # ---------------- items: (uri, output name, source, audio loader, reference) ----------------
+    items: List[Dict] = []
+    if args.audio:
+        files = collect_audio(args.audio, args.recursive)
+        if not files and not args.manifest:
+            sys.exit(f"no audio files ({' '.join(AUDIO_EXTS)}) in {args.audio}")
+        for path, rel in files:
+            items.append(dict(uri=rel.name, rel=rel, source=str(path), ref_segs=None,
+                              load=lambda path=path: load_audio(str(path), MONO)))
+    if args.manifest:
+        items += manifest_items(args.manifest, args.audio_root or MANIFEST_AUDIO_ROOT, MONO, args.uri,
+                                args.max_cuts)
+    if not items:
+        sys.exit("nothing to process")
+
+    def get_ref(it: Dict, T: int) -> Optional[np.ndarray]:
+        if it["ref_segs"] is not None:                                      # manifest supervisions
+            return segments_to_ref(it["ref_segs"], T)
+        if args.ref_rttm:
+            rp = find_ref(Path(args.ref_rttm), it["rel"], it["uri"], len(items))
+            if rp is None:
+                print(f"  no reference RTTM for {it['uri']}")
+                return None
+            return read_rttm(rp, it["uri"], T)
+        return None
+
+    names = [it["rel"].name for it in items]
+    dup = sorted({u for u in names if names.count(u) > 1})
+    if dup:
+        print(f"warning: same name for several recordings {dup[:5]}: their RTTM uris clash in all.rttm")
+
     engine = DiarEngine(MODEL_PATH, QWEN_TOKENIZER, WEIGHTS, CODEC_CKPT, n_q=N_Q,
                         codebook_size=CODEBOOK_SIZE, head_hidden=HEAD_HIDDEN, lora=LORA,
                         lora_r=LORA_R, lora_alpha=LORA_ALPHA,
@@ -906,115 +1032,149 @@ if __name__ == "__main__":
                     train_min_clean_sec=TRAIN_MIN_CLEAN_SEC, ahc_threshold=AHC_THRESHOLD,
                     min_cluster_size=MIN_CLUSTER_SIZE, constrained=CONSTRAINED_ASSIGNMENT, verbose=not args.quiet)
     sweep = sorted(set(AHC_SWEEP) | {AHC_THRESHOLD}) if args.sweep else None
-    if args.sweep and not args.ref_rttm:
-        print("note: --sweep without --ref_rttm only reports the number of clusters per threshold")
-    tot_sweep = {t: dict(ms=0.0, fa=0.0, cs=0.0, ref=0.0, n=0, spk=0) for t in (sweep or [])}
+    collars = list(EVAL_COLLARS)
 
-    names = [r.name for _, r in files]
-    dup = sorted({u for u in names if names.count(u) > 1})
-    if dup:
-        print(f"warning: same file name in several folders {dup[:5]}: their RTTM uris clash in all.rttm")
-    print(f"{len(files)} audio file(s) -> {out_dir}")
-    tot = dict(ms=0.0, fa=0.0, cs=0.0, ref=0.0, n=0)
+    def new_tot():
+        return dict(ms=0.0, fa=0.0, cs=0.0, ref=0.0, n=0, spk=0)
+
+    def add(tot, m):
+        for k in ("ms", "fa", "cs"):
+            tot[k] += m[k] * m["ref_frames"]
+        tot["ref"] += m["ref_frames"]
+        tot["n"] += 1
+
+    def fmt(tot):
+        r = max(tot["ref"], 1)
+        return (f"DER {100 * (tot['ms'] + tot['fa'] + tot['cs']) / r:.2f}% (MS {100 * tot['ms'] / r:.2f} "
+                f"FA {100 * tot['fa'] / r:.2f} CS {100 * tot['cs'] / r:.2f})")
+
+    tot = {c: new_tot() for c in collars}
+    tot_sweep = {t: new_tot() for t in (sweep or [])}
+    rows: List[List] = []                                                   # results.tsv
+    (out_dir / "ref").mkdir(exist_ok=True)
+    print(f"{len(items)} recording(s) -> {out_dir}")
     failed: List[str] = []
     t_all = time.time()
-    for i, (path, rel) in enumerate(files, 1):
-        uri = rel.name
+    for i, it in enumerate(items, 1):
+        uri, rel = it["uri"], it["rel"]
         dst = out_dir / rel.parent
         rttm_path = dst / f"{uri}.rttm"
-        if args.skip_existing and rttm_path.exists():
-            print(f"[{i}/{len(files)}] {uri}: RTTM exists, skipped")
-            continue
-        print(f"\n[{i}/{len(files)}] {path}")
         try:
             dst.mkdir(parents=True, exist_ok=True)
-            audio = load_audio(str(path), MONO)
-            dur = len(audio) / SAMPLE_RATE
-            t0 = time.time()
-            res = vc(audio, num_speakers=args.num_speakers, min_speakers=MIN_SPEAKERS,
-                     max_speakers=MAX_NUM_SPEAKERS, thresholds=sweep)
-            probs, info = res[AHC_THRESHOLD] if sweep else res
-            T = max(1, math.ceil(dur * FPS))
-            # pyannote to_annotation: min_duration_on 0, min_duration_off 0 (its default)
-            act, segs = postprocess(probs[:, :T], 0.5, 1, 0.0, MIN_DURATION_OFF, 0.0)
-            el = time.time() - t0
-            write_rttm(rttm_path, uri, segs)
-            with open(dst / f"{uri}.json", "w") as f:
-                json.dump({"uri": uri, "audio": str(path), "mode": "vc", "duration": round(dur, 2),
-                           "info": info, "segments": segs}, f, indent=1)
-            if args.save_npz and getattr(vc, "last", None) is not None:
-                np.savez_compressed(dst / f"{uri}_vc.npz", segmentation=vc.last["segmentation"].astype(np.float16),
-                                    embeddings=vc.last["embeddings"], count=vc.last["count"],
-                                    hard_clusters=vc.last.get("hard_clusters", np.zeros(0)),
-                                    seg_duration=SEG_DURATION, seg_step=SEG_STEP)
-            print(f"{uri}: {dur:.1f} s, {act.shape[0]} speakers, {len(segs)} segments, {el:.1f} s "
-                  f"({el / max(dur, 1e-6):.2f} x real time) -> {rttm_path}")
-            print(f"  windows {info.get('windows', 0)} | local speakers {info.get('embeddings', 0)} "
-                  f"(used to train the clustering: {info.get('train_embeddings', 0)}) | clusters "
-                  f"{info.get('clusters', 0)} | active local speakers left unassigned "
-                  f"{info.get('unassigned_active', 0)}")
-            if len(files) == 1:
-                for d in segs:
-                    print(f"  {d['speaker']}  {d['start']:8.2f}  {d['end']:8.2f}")
-            if args.ref_rttm:
-                ref_path = find_ref(Path(args.ref_rttm), rel, uri, len(files))
-                if ref_path is None:
-                    print(f"  no reference RTTM for {uri}")
-                else:
-                    ref = read_rttm(ref_path, uri, T)
-                    m = pit_der(act, ref)
-                    n_ref = float(ref.sum())
-                    for k in ("ms", "fa", "cs"):
-                        tot[k] += m[k] * max(n_ref, 1)
-                    tot["ref"] += max(n_ref, 1)
-                    tot["n"] += 1
-                    print(f"  PIT DER {100 * m['der']:.2f}% (MS {100 * m['ms']:.2f} FA {100 * m['fa']:.2f} "
-                          f"CS {100 * m['cs']:.2f}) | speakers ref {m['n_ref_spk']} hyp {m['n_hyp_spk']}")
-            if sweep:
+            if it["ref_segs"] is not None:                                  # reference RTTM, for md-eval / dscore
+                (out_dir / "ref" / rel.parent).mkdir(parents=True, exist_ok=True)
+                write_rttm(out_dir / "ref" / rel.parent / f"{uri}.rttm", uri,
+                           [{"speaker": s, "start": round(a, 3), "end": round(b, 3)}
+                            for s, a, b in sorted(it["ref_segs"], key=lambda x: (x[1], x[0]))])
+            if args.skip_existing and rttm_path.exists():
+                print(f"[{i}/{len(items)}] {uri}: RTTM exists, not recomputed")
+                info_p = dst / f"{uri}.json"
+                dur = json.load(open(info_p))["duration"] if info_p.exists() else None
+                if dur is None:
+                    continue
+                T = max(1, math.ceil(dur * FPS))
+                act = read_rttm(rttm_path, uri, T)
+                res, info, el = None, {}, 0.0
+            else:
+                print(f"\n[{i}/{len(items)}] {it['source']}")
+                audio = it["load"]()
+                dur = len(audio) / SAMPLE_RATE
+                if it.get("channels", 1) > 1:
+                    print(f"  {it['channels']} channels -> {MONO}, {dur:.1f} s")
+                t0 = time.time()
+                res = vc(audio, num_speakers=args.num_speakers, min_speakers=MIN_SPEAKERS,
+                         max_speakers=MAX_NUM_SPEAKERS, thresholds=sweep)
+                del audio
+                probs, info = res[AHC_THRESHOLD] if sweep else res
+                T = max(1, math.ceil(dur * FPS))
+                # pyannote to_annotation: min_duration_on 0, min_duration_off 0 (its default)
+                act, segs = postprocess(probs[:, :T], 0.5, 1, 0.0, MIN_DURATION_OFF, 0.0)
+                el = time.time() - t0
+                write_rttm(rttm_path, uri, segs)
+                with open(dst / f"{uri}.json", "w") as f:
+                    json.dump({"uri": uri, "audio": it["source"], "mode": "vc", "duration": round(dur, 2),
+                               "info": info, "segments": segs}, f, indent=1)
+                if args.save_npz and getattr(vc, "last", None) is not None:
+                    np.savez_compressed(dst / f"{uri}_vc.npz",
+                                        segmentation=vc.last["segmentation"].astype(np.float16),
+                                        embeddings=vc.last["embeddings"], count=vc.last["count"],
+                                        hard_clusters=vc.last.get("hard_clusters", np.zeros(0)),
+                                        seg_duration=SEG_DURATION, seg_step=SEG_STEP)
+                print(f"{uri}: {dur:.1f} s, {act.shape[0]} speakers, {len(segs)} segments, {el:.1f} s "
+                      f"({el / max(dur, 1e-6):.2f} x real time) -> {rttm_path}")
+                print(f"  windows {info.get('windows', 0)} | local speakers {info.get('embeddings', 0)} "
+                      f"(used to train the clustering: {info.get('train_embeddings', 0)}) | clusters "
+                      f"{info.get('clusters', 0)} | active local speakers left unassigned "
+                      f"{info.get('unassigned_active', 0)}")
+                if len(items) == 1:
+                    for d in segs:
+                        print(f"  {d['speaker']}  {d['start']:8.2f}  {d['end']:8.2f}")
+
+            ref = get_ref(it, T)
+            if ref is not None:
+                row = [uri, round(dur, 2), int(ref.any(1).sum()), int(act.any(1).sum())]
+                parts = []
+                for c in collars:
+                    m = pit_der(act, ref, c)
+                    add(tot[c], m)
+                    row += [round(100 * m[k], 2) for k in ("der", "ms", "fa", "cs")]
+                    parts.append(f"collar {c:g}: DER {100 * m['der']:.2f}% (MS {100 * m['ms']:.2f} "
+                                 f"FA {100 * m['fa']:.2f} CS {100 * m['cs']:.2f})")
+                rows.append(row)
+                print(f"  speakers ref {row[2]} hyp {row[3]} | " + " | ".join(parts))
+            if sweep and res is not None:
                 line = []
-                ref = None
-                if args.ref_rttm:
-                    rp = find_ref(Path(args.ref_rttm), rel, uri, len(files))
-                    ref = read_rttm(rp, uri, T) if rp is not None else None
                 for t in sweep:
                     a_t, _ = postprocess(res[t][0][:, :T], 0.5, 1, 0.0, MIN_DURATION_OFF, 0.0)
-                    st = tot_sweep[t]
-                    st["spk"] += a_t.shape[0]
+                    tot_sweep[t]["spk"] += a_t.shape[0]
                     if ref is not None:
-                        m_t = pit_der(a_t, ref)
-                        n_ref = max(float(ref.sum()), 1)
-                        for k in ("ms", "fa", "cs"):
-                            st[k] += m_t[k] * n_ref
-                        st["ref"] += n_ref
-                        st["n"] += 1
+                        m_t = pit_der(a_t, ref, collars[0])
+                        add(tot_sweep[t], m_t)
                         line.append(f"{t:g}: {a_t.shape[0]} spk {100 * m_t['der']:.1f}%")
                     else:
                         line.append(f"{t:g}: {a_t.shape[0]} spk")
                 print("  sweep  " + " | ".join(line))
-        except Exception as ex:                               # one bad file must not stop the run
-            failed.append(str(path))
-            print(f"  FAILED {path}: {type(ex).__name__}: {ex}")
+        except Exception as ex:                               # one bad recording must not stop the run
+            failed.append(it["source"])
+            print(f"  FAILED {it['source']}: {type(ex).__name__}: {ex}")
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-    with open(out_dir / "all.rttm", "w") as f:
-        for _, rel in files:
-            p = out_dir / rel.parent / f"{rel.name}.rttm"
-            if p.exists():
-                f.write(p.read_text())
-    print(f"\ndone: {len(files) - len(failed)}/{len(files)} files in {time.time() - t_all:.0f} s")
-    if tot["n"]:
-        print(f"corpus PIT DER over {tot['n']} files: {100 * (tot['ms'] + tot['fa'] + tot['cs']) / tot['ref']:.2f}% "
-              f"(MS {100 * tot['ms'] / tot['ref']:.2f} FA {100 * tot['fa'] / tot['ref']:.2f} "
-              f"CS {100 * tot['cs'] / tot['ref']:.2f}; per-file speaker mapping, no collar)")
+    for sub in ("", "ref"):
+        with open(out_dir / sub / "all.rttm", "w") as f:
+            for it in items:
+                p = out_dir / sub / it["rel"].parent / f"{it['uri']}.rttm"
+                if p.exists():
+                    f.write(p.read_text())
+    if not any(it["ref_segs"] is not None for it in items):
+        (out_dir / "ref" / "all.rttm").unlink(missing_ok=True)
+        try:
+            (out_dir / "ref").rmdir()
+        except OSError:
+            pass
+    print(f"\ndone: {len(items) - len(failed)}/{len(items)} recordings in {time.time() - t_all:.0f} s")
+    if rows:
+        with open(out_dir / "results.tsv", "w") as f:
+            f.write("\t".join(["uri", "duration", "ref_spk", "hyp_spk"] +
+                              [f"{k}@{c:g}" for c in collars for k in ("der", "ms", "fa", "cs")]) + "\n")
+            for r in rows:
+                f.write("\t".join(map(str, r)) + "\n")
+            for c in collars:
+                f.write(f"# corpus collar {c:g}: {fmt(tot[c])}\n")
+        n_ok = sum(r[2] == r[3] for r in rows)
+        print(f"corpus over {len(rows)} recordings (per-recording speaker mapping, overlap scored, "
+              f"weighted by reference speech):")
+        for c in collars:
+            print(f"  collar {c:<4g}: {fmt(tot[c])}")
+        print(f"  speaker count correct in {n_ok}/{len(rows)} recordings -> {out_dir / 'results.tsv'}")
     if sweep:
-        print("AHC threshold sweep (corpus):")
+        print(f"AHC threshold sweep (corpus, collar {collars[0]:g}; recordings recomputed in this run):")
         for t in sweep:
             st = tot_sweep[t]
-            der = f"PIT DER {100 * (st['ms'] + st['fa'] + st['cs']) / st['ref']:.2f}% (CS {100 * st['cs'] / st['ref']:.2f})" \
-                if st["n"] else "no reference"
+            der = fmt(st) if st["n"] else "no reference"
             print(f"  threshold {t:<6g} (cos {1 - t * t / 2:+.3f}): {der} | speakers found {st['spk']}"
                   f"{'   <- AHC_THRESHOLD' if t == AHC_THRESHOLD else ''}")
     if failed:
         print(f"FAILED ({len(failed)}): " + ", ".join(failed))
-    print(f"outputs in {out_dir}: <name>.rttm / <name>.json per file + all.rttm")
+    print(f"outputs in {out_dir}: <name>.rttm / <name>.json per recording + all.rttm"
+          + (" | reference: ref/<name>.rttm + ref/all.rttm" if (out_dir / "ref").exists() else ""))
