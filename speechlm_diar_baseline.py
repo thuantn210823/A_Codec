@@ -8,8 +8,8 @@ VBx-style speaker linking across windows. Self-contained (PyTorch Lightning + HF
 no ESPnet install needed, but the model follows ESPnet-SpeechLM's `ar_delay` core LM.
 
   input   30 s window -> 9 token streams per frame: 8 EnCodec codebooks (24 kHz model, 6 kbps,
-          75 frames/s; ESPnet speechlm.sh default codec) + 1 HuBERT k-means stream (the paper uses
-          XEUS; ESPnet's listed SSL choice is HuBERT). The 9 tokens of a frame are embedded with one
+          75 frames/s; ESPnet speechlm.sh default codec) + 1 WavLM Base+ k-means stream (the paper
+          uses XEUS, which needs ESPnet to load; WavLM is trained on noisy and overlapped speech). The 9 tokens of a frame are embedded with one
           shared table and summed; the streams are delay-interleaved (stream q shifted q steps).
   model   decoder-only HF LM (default SmolLM-1.7B: the paper's 1.7B size, an ESPnet-supported
           backbone), full fine-tuning. Text embeddings are replaced by the speech/task vocabulary;
@@ -31,12 +31,12 @@ no ESPnet install needed, but the model follows ESPnet-SpeechLM's `ar_delay` cor
           pyannote used by vibevoice_diar_infer_vc_redimnet.py; the paper uses VBx + WeSpeaker),
           or "raw" (decoded ids used as they are).
 
-Not specified in the paper (choices made here, all in the config block): HuBERT model / layer /
+Not specified in the paper (choices made here, all in the config block): SSL model / layer /
 k-means size, label tokens for SAD/OD tuples, empty-block encoding, scheduler after warm-up
 (ESPnet warmuplr), batch size, time-mask sizes, loss weights (1.0), median-filter grid.
 
 Usage (one step per launch; settings are constants in the config block)
-    python speechlm_diar_baseline.py kmeans   --splits ami_train          # fit HuBERT k-means
+    python speechlm_diar_baseline.py kmeans   --splits ami_train          # fit SSL (WavLM) k-means
     python speechlm_diar_baseline.py tokenize --splits sim_train sim_dev ami_train ami_dev ...
     python speechlm_diar_baseline.py train    --stage sim                 # then --stage adapt
     python speechlm_diar_baseline.py infer    --manifest ami_test.jsonl --out_dir out_ami/
@@ -189,17 +189,17 @@ def build_sequence(tok: np.ndarray, tgt: List[int], V: Vocab) -> Tuple[np.ndarra
 
 
 # ============================================================
-# Audio tokenizer: EnCodec 24 kHz (8 x 1024 @ 75 Hz) + HuBERT k-means (one stream, mapped to 75 Hz)
+# Audio tokenizer: EnCodec 24 kHz (8 x 1024 @ 75 Hz) + SSL (WavLM) k-means (one stream, mapped to 75 Hz)
 # ============================================================
 class AudioTokenizer:
-    def __init__(self, encodec_tag: str, hubert_tag: str, hubert_layer: int, kmeans_path: Optional[str],
+    def __init__(self, encodec_tag: str, ssl_tag: str, ssl_layer: int, kmeans_path: Optional[str],
                  device: str, bandwidth: float = 6.0):
-        from transformers import AutoFeatureExtractor, EncodecModel, HubertModel
+        from transformers import AutoFeatureExtractor, AutoModel, EncodecModel
         self.device = device
         self.codec = EncodecModel.from_pretrained(encodec_tag).eval().to(device)
-        self.hubert = HubertModel.from_pretrained(hubert_tag).eval().to(device)
-        self.fe = AutoFeatureExtractor.from_pretrained(hubert_tag)
-        self.layer, self.bandwidth = hubert_layer, bandwidth
+        self.ssl = AutoModel.from_pretrained(ssl_tag).eval().to(device)      # WavLM / HuBERT / wav2vec2 family
+        self.fe = AutoFeatureExtractor.from_pretrained(ssl_tag)
+        self.layer, self.bandwidth = ssl_layer, bandwidth
         self.centroids = None
         if kmeans_path:
             self.centroids = torch.from_numpy(np.load(kmeans_path)).float().to(device)
@@ -207,11 +207,11 @@ class AudioTokenizer:
     @torch.inference_mode()
     def ssl_features(self, wav16: np.ndarray) -> torch.Tensor:
         x = self.fe(wav16, sampling_rate=SAMPLE_RATE, return_tensors="pt").input_values.to(self.device)
-        return self.hubert(x, output_hidden_states=True).hidden_states[self.layer][0].float()   # (T50, D)
+        return self.ssl(x, output_hidden_states=True).hidden_states[self.layer][0].float()   # (T50, D)
 
     @torch.inference_mode()
     def __call__(self, wav16: np.ndarray) -> np.ndarray:
-        """16 kHz mono -> (frames at 75 Hz, 9) int16: 8 EnCodec codes + 1 HuBERT cluster."""
+        """16 kHz mono -> (frames at 75 Hz, 9) int16: 8 EnCodec codes + 1 SSL cluster."""
         import torchaudio
         wav16 = np.asarray(wav16, np.float32)
         x = torch.from_numpy(wav16).to(self.device)
@@ -294,9 +294,9 @@ def load_cuts(manifests: List[str], audio_root: Optional[str]):
 
 
 def fit_kmeans(splits: Dict[str, Dict], names: List[str], cfg: Dict):
-    """MiniBatchKMeans on HuBERT features of random windows (streamed, low memory)."""
+    """MiniBatchKMeans on SSL (WavLM) features of random windows (streamed, low memory)."""
     from sklearn.cluster import MiniBatchKMeans
-    tz = AudioTokenizer(cfg["ENCODEC_TAG"], cfg["HUBERT_TAG"], cfg["HUBERT_LAYER"], None, cfg["DEVICE"])
+    tz = AudioTokenizer(cfg["ENCODEC_TAG"], cfg["SSL_TAG"], cfg["SSL_LAYER"], None, cfg["DEVICE"])
     cuts = [c for n in names for c in load_cuts(splits[n]["manifests"], cfg["AUDIO_ROOT"])]
     random.Random(0).shuffle(cuts)
     km = MiniBatchKMeans(n_clusters=cfg["N_SSL"], batch_size=10000, random_state=0, n_init=3)
@@ -1227,10 +1227,10 @@ TASK_CHAIN = ("sad", "od", "sd")                # best in the paper (Table III);
 # Audio tokens
 # local folders of downloaded HF models (as MODEL_PATH for VibeVoice); nothing is downloaded
 ENCODEC_TAG = "/home/voice/data/voice/voice-models/encodec_24khz"       # facebook/encodec_24khz: ESPnet default codec, 6 kbps = 8 codebooks
-HUBERT_TAG = "/home/voice/data/voice/voice-models/hubert-base-ls960"    # facebook/hubert-base-ls960: SSL stream (paper: XEUS)
-HUBERT_LAYER = 9
+SSL_TAG = "/home/voice/data/voice/voice-models/wavlm-base-plus"        # microsoft/wavlm-base-plus: SSL stream (paper: XEUS)
+SSL_LAYER = 8                                   # middle layer (hidden_states[0] = CNN features)
 N_SSL = 1000                                    # k-means clusters
-KMEANS_PATH = TOK_ROOT / f"hubert_l{HUBERT_LAYER}_k{N_SSL}.npy"
+KMEANS_PATH = TOK_ROOT / f"{Path(SSL_TAG).name}_l{SSL_LAYER}_k{N_SSL}.npy"
 KMEANS_HOURS = 20.0                             # audio used to fit the k-means
 
 # Model (paper: 1.7B decoder-only Transformer, delay head, full fine-tuning)
@@ -1307,7 +1307,7 @@ def build_infer_diarizer(args):
     model = SpeechLMDiar(HF_MODEL, len(V), grad_ckpt=False, attn=ATTN, pretrained=False)
     load_weights(model, weights)
     model = model.to(DEVICE, torch.bfloat16).eval()
-    tz = AudioTokenizer(ENCODEC_TAG, HUBERT_TAG, HUBERT_LAYER, str(KMEANS_PATH), DEVICE)
+    tz = AudioTokenizer(ENCODEC_TAG, SSL_TAG, SSL_LAYER, str(KMEANS_PATH), DEVICE)
     engine = SpeechLMEngine(model, tz, V, DEVICE, max_new_tokens=MAX_NEW_TOKENS, sad_check=SAD_CROSSCHECK,
                             median=MEDIAN_FRAMES)
     print(f"[speechlm] {weights} | chain {'->'.join(V.chain)} | linking {args.linking}")
@@ -1515,7 +1515,7 @@ def run_infer(args):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("kmeans", help="fit the HuBERT k-means (SSL token stream)")
+    p = sub.add_parser("kmeans", help="fit the SSL (WavLM) k-means (SSL token stream)")
     p.add_argument("--splits", nargs="+", required=True, help=f"names from SPLITS: {', '.join(SPLITS)}")
     p = sub.add_parser("tokenize", help="windows -> 9-stream audio tokens + event targets")
     p.add_argument("--splits", nargs="+", required=True, help=f"names from SPLITS: {', '.join(SPLITS)}")
@@ -1542,8 +1542,8 @@ if __name__ == "__main__":
     args = ap.parse_args()
     cfg = config()
 
-    check_model_dirs({"kmeans": ["ENCODEC_TAG", "HUBERT_TAG"], "tokenize": ["ENCODEC_TAG", "HUBERT_TAG"], "train": ["HF_MODEL"],
-                      "infer": ["ENCODEC_TAG", "HUBERT_TAG", "HF_MODEL"]}[args.cmd])
+    check_model_dirs({"kmeans": ["ENCODEC_TAG", "SSL_TAG"], "tokenize": ["ENCODEC_TAG", "SSL_TAG"], "train": ["HF_MODEL"],
+                      "infer": ["ENCODEC_TAG", "SSL_TAG", "HF_MODEL"]}[args.cmd])
     if args.cmd == "kmeans":
         fit_kmeans(SPLITS, args.splits, cfg)
     elif args.cmd == "tokenize":
@@ -1557,7 +1557,7 @@ if __name__ == "__main__":
             if (old.n_ssl, old.chain) != (V.n_ssl, V.chain):
                 sys.exit(f"{vp} was built with n_ssl={old.n_ssl}, chain={old.chain}: use another TOK_ROOT")
         V.save(vp)
-        tz = AudioTokenizer(ENCODEC_TAG, HUBERT_TAG, HUBERT_LAYER, str(KMEANS_PATH), DEVICE)
+        tz = AudioTokenizer(ENCODEC_TAG, SSL_TAG, SSL_LAYER, str(KMEANS_PATH), DEVICE)
         for name in args.splits:
             tokenize_split(name, SPLITS[name], cfg, V, tz)
     elif args.cmd == "train":
