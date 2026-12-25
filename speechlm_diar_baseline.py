@@ -11,7 +11,7 @@ no ESPnet install needed, but the model follows ESPnet-SpeechLM's `ar_delay` cor
           75 frames/s; ESPnet speechlm.sh default codec) + 1 WavLM Base+ k-means stream (the paper
           uses XEUS, which needs ESPnet to load; WavLM is trained on noisy and overlapped speech). The 9 tokens of a frame are embedded with one
           shared table and summed; the streams are delay-interleaved (stream q shifted q steps).
-  model   decoder-only HF LM (default SmolLM-1.7B: the paper's 1.7B size, an ESPnet-supported
+  model   decoder-only HF LM (default SmolLM2-1.7B: the paper's 1.7B size, 8k context, ESPnet-supported
           backbone), full fine-tuning. Text embeddings are replaced by the speech/task vocabulary;
           the output head is tied to it (ESPnet share_emb).
   output  one stream (the other 8 are padding):
@@ -38,6 +38,7 @@ k-means size, label tokens for SAD/OD tuples, empty-block encoding, scheduler af
 Usage (one step per launch; settings are constants in the config block)
     python speechlm_diar_baseline.py kmeans   --splits ami_train          # fit SSL (WavLM) k-means
     python speechlm_diar_baseline.py tokenize --splits sim_train sim_dev ami_train ami_dev ...
+        (N GPUs: run N processes with --shard 0/N .. --shard N-1/N, same --splits)
     python speechlm_diar_baseline.py train    --stage sim                 # then --stage adapt
     python speechlm_diar_baseline.py infer    --manifest ami_test.jsonl --out_dir out_ami/
     python speechlm_diar_baseline.py infer    meeting.wav --out_dir out/ --linking raw
@@ -54,6 +55,11 @@ import sys
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+# OpenBLAS with one thread per core overflows its memory-region table on many-core machines
+# ("BLAS: Bad memory unallocation" / "double free or corruption" in the k-means updates).
+# Must be set before numpy is imported.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import numpy as np
 import torch
@@ -205,28 +211,37 @@ class AudioTokenizer:
             self.centroids = torch.from_numpy(np.load(kmeans_path)).float().to(device)
 
     @torch.inference_mode()
-    def ssl_features(self, wav16: np.ndarray) -> torch.Tensor:
+    def ssl_features(self, wav16) -> torch.Tensor:
+        """One wav -> (T50, D); a list of equal-length wavs -> (B, T50, D)."""
         x = self.fe(wav16, sampling_rate=SAMPLE_RATE, return_tensors="pt").input_values.to(self.device)
-        return self.ssl(x, output_hidden_states=True).hidden_states[self.layer][0].float()   # (T50, D)
+        h = self.ssl(x, output_hidden_states=True).hidden_states[self.layer].float()
+        return h if isinstance(wav16, list) else h[0]
 
     @torch.inference_mode()
-    def __call__(self, wav16: np.ndarray) -> np.ndarray:
-        """16 kHz mono -> (frames at 75 Hz, 9) int16: 8 EnCodec codes + 1 SSL cluster."""
+    def batch(self, wavs: List[np.ndarray]) -> List[np.ndarray]:
+        """Equal-length 16 kHz mono wavs -> per wav (frames at 75 Hz, 9) int16: 8 EnCodec codes + 1 SSL
+        cluster. Every wav is encoded independently (no padding), so batching does not change the tokens."""
         import torchaudio
-        wav16 = np.asarray(wav16, np.float32)
-        x = torch.from_numpy(wav16).to(self.device)
-        x24 = torchaudio.functional.resample(x[None], SAMPLE_RATE, CODEC_RATE)
+        wavs = [np.asarray(w, np.float32) for w in wavs]
+        if len({len(w) for w in wavs}) != 1:
+            raise ValueError("AudioTokenizer.batch needs equal-length wavs")
+        x = torch.from_numpy(np.stack(wavs)).to(self.device)                # (B, T)
+        x24 = torchaudio.functional.resample(x, SAMPLE_RATE, CODEC_RATE)
         codes = self.codec.encode(x24[:, None], bandwidth=self.bandwidth).audio_codes
-        codes = codes.reshape(-1, *codes.shape[-2:])[0]                     # (chunks, B, 8, n) or (B, 8, n) -> (8, n)
-        if codes.shape[0] != N_CODEC:
-            raise ValueError(f"EnCodec returned {codes.shape[0]} codebooks, expected {N_CODEC} (bandwidth)")
-        n = codes.shape[1]
-        h = self.ssl_features(wav16)
-        ssl = torch.cdist(h, self.centroids).argmin(1)                      # (T50,)
-        rate = h.shape[0] / max(n, 1)
-        idx = torch.clamp((torch.arange(n, device=self.device) * rate).long(), max=h.shape[0] - 1)
-        out = torch.cat([codes.T, ssl[idx][:, None]], 1)
-        return out.short().cpu().numpy()
+        codes = codes.reshape(-1, *codes.shape[-3:])[0]                     # (chunks, B, 8, n) or (B, 8, n) -> (B, 8, n)
+        if codes.shape[1] != N_CODEC:
+            raise ValueError(f"EnCodec returned {codes.shape[1]} codebooks, expected {N_CODEC} (bandwidth)")
+        n = codes.shape[2]
+        h = self.ssl_features(wavs)                                         # (B, T50, D)
+        ssl = torch.cdist(h, self.centroids[None]).argmin(-1)               # (B, T50)
+        rate = h.shape[1] / max(n, 1)
+        idx = torch.clamp((torch.arange(n, device=self.device) * rate).long(), max=h.shape[1] - 1)
+        out = torch.cat([codes.transpose(1, 2), ssl[:, idx, None]], 2)      # (B, n, 9)
+        return list(out.short().cpu().numpy())
+
+    def __call__(self, wav16: np.ndarray) -> np.ndarray:
+        """16 kHz mono -> (frames at 75 Hz, 9) int16."""
+        return self.batch([wav16])[0]
 
 
 # ============================================================
@@ -324,45 +339,94 @@ def fit_kmeans(splits: Dict[str, Dict], names: List[str], cfg: Dict):
     print(f"k-means ({cfg['N_SSL']} clusters, {total / 3600:.1f} h) -> {cfg['KMEANS_PATH']}")
 
 
-def tokenize_split(name: str, spec: Dict, cfg: Dict, V: Vocab, tz: AudioTokenizer):
-    """Windows of one split -> <TOK_ROOT>/<name>/tokens.bin (int16, (frames, 9)) + index.jsonl
-    (one line per window: offset, length, target ids). Resumable per session."""
+def shard_files(d: Path, shard: Tuple[int, int]) -> Tuple[Path, Path]:
+    """(index, tokens) file pair of one shard; one process: index.jsonl / tokens.bin."""
+    k, n = shard
+    sfx = "" if n == 1 else f".s{k}"
+    return d / f"index{sfx}.jsonl", d / f"tokens{sfx}.bin"
+
+
+def split_files(d: Path) -> List[Tuple[Path, Path]]:
+    """All (index, tokens) pairs of a tokenized split (one per shard)."""
+    return [(p, d / p.name.replace("index", "tokens", 1).replace(".jsonl", ".bin"))
+            for p in sorted(d.glob("index*.jsonl"))]
+
+
+def tokenize_split(name: str, spec: Dict, cfg: Dict, V: Vocab, tz: AudioTokenizer,
+                   shard: Tuple[int, int] = (0, 1)):
+    """Windows of one split -> <TOK_ROOT>/<name>/tokens[.sK].bin (int16, (frames, 9)) + index[.sK].jsonl
+    (one line per window: offset, length, target ids). Resumable per session. Sessions are split
+    round-robin over N shards (one process / GPU each); training reads every shard's files.
+    Full-length windows are encoded TOK_BATCH at a time; the next session's audio loads meanwhile."""
+    from concurrent.futures import ThreadPoolExecutor
     d = Path(cfg["TOK_ROOT"]) / name
     d.mkdir(parents=True, exist_ok=True)
-    idx_p, bin_p = d / "index.jsonl", d / "tokens.bin"
+    idx_p, bin_p = shard_files(d, shard)
+    if idx_p.exists():                                                     # killed while writing the index:
+        raw = open(idx_p).read()                                           # drop the cut-off session, redo it
+        rows = raw.splitlines()
+        try:
+            if rows:
+                json.loads(rows[-1])
+            ok = raw == "" or raw.endswith("\n")
+        except json.JSONDecodeError:
+            ok = False
+        if not ok:
+            last = json.loads(rows[-2])["rec"] if len(rows) > 1 else None
+            rows = [l for l in rows[:-1] if json.loads(l)["rec"] != last]
+            with open(idx_p, "w") as f:
+                f.write("".join(l + "\n" for l in rows))
+            print(f"[{name}] {idx_p.name}: incomplete last session dropped (it is tokenized again)")
     done, off = set(), 0
-    if idx_p.exists():
-        for l in open(idx_p):
+    for ip, _ in split_files(d):                                           # sessions done by any shard
+        for l in open(ip):
             r = json.loads(l)
             done.add(r["rec"])
-            off = max(off, r["off"] + r["n"])
+            if ip == idx_p:
+                off = max(off, r["off"] + r["n"])
     if bin_p.exists():                                                     # drop a half-written session
         with open(bin_p, "r+b") as f:
             f.truncate(off * N_STREAMS * 2)
     train = spec["mode"] == "train"
     step = cfg["TRAIN_STEP"] if train else MAX_WIN
-    cuts = load_cuts(spec["manifests"], cfg["AUDIO_ROOT"])
-    n_win = n_drop = 0
-    t0 = time.time()
+    cuts = load_cuts(spec["manifests"], cfg["AUDIO_ROOT"])[shard[0]::shard[1]]
+    todo, n_drop = [], 0
+    for c in cuts:
+        if c.id in done:
+            continue
+        wins, dropped = session_windows(c, MAX_WIN, step, cfg["MIN_WIN_SEC"], cfg["SPK_ID_SCOPE"])
+        n_drop += dropped
+        if wins:
+            todo.append((c, wins))
+    print(f"[{name}] shard {shard[0]}/{shard[1]}: {len(todo)} sessions to tokenize "
+          f"({len(cuts) - len(todo)} done or empty)")
+    bs = max(1, int(cfg["TOK_BATCH"]))
+    n_win, t0, audio_sec = 0, time.time(), 0.0
+    pool = ThreadPoolExecutor(1)
+    nxt = pool.submit(load_cut_audio, todo[0][0], cfg["MONO"]) if todo else None
     with open(bin_p, "ab") as fb, open(idx_p, "a") as fi:
-        for ci, c in enumerate(cuts):
-            rec = c.id
-            if rec in done:
-                continue
-            wins, dropped = session_windows(c, MAX_WIN, step, cfg["MIN_WIN_SEC"], cfg["SPK_ID_SCOPE"])
-            n_drop += dropped
-            if not wins:
-                continue
-            audio = load_cut_audio(c, cfg["MONO"])
-            lines = []
+        for si, (c, wins) in enumerate(todo):
+            audio = nxt.result()
+            nxt = pool.submit(load_cut_audio, todo[si + 1][0], cfg["MONO"]) if si + 1 < len(todo) else None
+            xs = []
             for w in wins:
                 a = int(round(w["start"] * SAMPLE_RATE))
-                x = audio[a:a + int(round(w["dur"] * SAMPLE_RATE))]
-                if len(x) < SAMPLE_RATE // 2:
-                    continue
-                tok = tz(x)
+                xs.append(audio[a:a + int(round(w["dur"] * SAMPLE_RATE))])
+            keep = [i for i, x in enumerate(xs) if len(x) >= SAMPLE_RATE // 2]
+            toks: Dict[int, np.ndarray] = {}
+            by_len: Dict[int, List[int]] = {}
+            for i in keep:
+                by_len.setdefault(len(xs[i]), []).append(i)
+            for ids in by_len.values():                                    # equal lengths -> one batch
+                for b in range(0, len(ids), bs):
+                    chunk = ids[b:b + bs]
+                    for i, t in zip(chunk, tz.batch([xs[i] for i in chunk])):
+                        toks[i] = t
+            lines = []
+            for i in keep:                                                 # write in window order
+                w, tok = wins[i], toks[i]
                 fb.write(tok.astype(np.int16).tobytes())
-                lines.append(json.dumps({"id": f"{rec}_{w['start']:.1f}", "rec": rec, "start": w["start"],
+                lines.append(json.dumps({"id": f"{c.id}_{w['start']:.1f}", "rec": c.id, "start": w["start"],
                                          "dur": w["dur"], "off": off, "n": len(tok),
                                          "tgt": window_targets(w["segs"], w["dur"], V)}))
                 off += len(tok)
@@ -370,8 +434,12 @@ def tokenize_split(name: str, spec: Dict, cfg: Dict, V: Vocab, tz: AudioTokenize
             fi.write("".join(l + "\n" for l in lines))                     # index after the tokens
             fi.flush()
             n_win += len(lines)
-            if (ci + 1) % 10 == 0:
-                print(f"  [{name}] {ci + 1}/{len(cuts)} sessions, {n_win} windows ({time.time() - t0:.0f} s)")
+            audio_sec += len(audio) / SAMPLE_RATE
+            if (si + 1) % 10 == 0 or si + 1 == len(todo):
+                el = time.time() - t0
+                print(f"  [{name}] {si + 1}/{len(todo)} sessions, {n_win} windows, {el:.0f} s "
+                      f"({audio_sec / max(el, 1e-6):.0f}x real time)")
+    pool.shutdown()
     print(f"[{name}] {n_win} new windows, {n_drop} dropped (speaker beyond <spk{MAX_SPK}>) -> {d}")
 
 
@@ -380,13 +448,15 @@ class WindowSet(torch.utils.data.Dataset):
         self.items, self.files = [], []
         for n in names:
             d = Path(cfg["TOK_ROOT"]) / n
-            if not (d / "index.jsonl").exists():
-                raise FileNotFoundError(f"{d}/index.jsonl: run `tokenize --splits {n}` first")
-            fid = len(self.files)
-            self.files.append(d / "tokens.bin")
-            for l in open(d / "index.jsonl"):
-                r = json.loads(l)
-                self.items.append((fid, r["off"], r["n"], r["tgt"]))
+            pairs = split_files(d)
+            if not pairs:
+                raise FileNotFoundError(f"{d}/index*.jsonl: run `tokenize --splits {n}` first")
+            for ip, bp in pairs:                                            # one pair per tokenize shard
+                fid = len(self.files)
+                self.files.append(bp)
+                for l in open(ip):
+                    r = json.loads(l)
+                    self.items.append((fid, r["off"], r["n"], r["tgt"]))
         self.V, self.train = V, train
         self.mask_n, self.mask_w = cfg["TIME_MASK_N"], cfg["TIME_MASK_FRAMES"]
         self._mm: Dict[int, np.memmap] = {}
@@ -1232,10 +1302,12 @@ SSL_LAYER = 8                                   # middle layer (hidden_states[0]
 N_SSL = 1000                                    # k-means clusters
 KMEANS_PATH = TOK_ROOT / f"{Path(SSL_TAG).name}_l{SSL_LAYER}_k{N_SSL}.npy"
 KMEANS_HOURS = 20.0                             # audio used to fit the k-means
+TOK_BATCH = 16                                  # 30 s windows per EnCodec / WavLM forward in `tokenize` (lower if OOM)
 
 # Model (paper: 1.7B decoder-only Transformer, delay head, full fine-tuning)
-HF_MODEL = "/home/voice/data/voice/voice-models/SmolLM-1.7B"           # HuggingFaceTB/SmolLM-1.7B (ESPnet-supported
-                                                                       # backbones: SmolLM, Qwen2, Llama-3.1, OLMo, Pythia)
+# HuggingFaceTB/SmolLM2-1.7B: 8k-position context (SmolLM v1 has 2k; one 30 s window is ~2.3k positions).
+# ESPnet-supported backbones: SmolLM(2), Qwen2, Llama-3.1, OLMo, Pythia
+HF_MODEL = "/home/voice/data/voice/voice-models/SmolLM2-1.7B"
 ATTN = "sdpa"                                   # "flash_attention_2" if installed
 GRAD_CKPT = True
 
@@ -1519,6 +1591,8 @@ if __name__ == "__main__":
     p.add_argument("--splits", nargs="+", required=True, help=f"names from SPLITS: {', '.join(SPLITS)}")
     p = sub.add_parser("tokenize", help="windows -> 9-stream audio tokens + event targets")
     p.add_argument("--splits", nargs="+", required=True, help=f"names from SPLITS: {', '.join(SPLITS)}")
+    p.add_argument("--shard", default="0/1", help="K/N: this process does sessions K, K+N, ... on GPU K "
+                   "(run N processes, K = 0..N-1; always the same N for one split)")
     p = sub.add_parser("train", help="train one stage (STAGES)")
     p.add_argument("--stage", required=True, choices=sorted(STAGES))
     p.add_argument("--resume", action="store_true", help="continue from <stage>/checkpoints/last.ckpt")
@@ -1556,10 +1630,21 @@ if __name__ == "__main__":
             old = Vocab.load(vp)
             if (old.n_ssl, old.chain) != (V.n_ssl, V.chain):
                 sys.exit(f"{vp} was built with n_ssl={old.n_ssl}, chain={old.chain}: use another TOK_ROOT")
-        V.save(vp)
-        tz = AudioTokenizer(ENCODEC_TAG, SSL_TAG, SSL_LAYER, str(KMEANS_PATH), DEVICE)
+        else:                                                               # atomic: shards may start together
+            tmp = vp.with_name(f"vocab.json.{os.getpid()}")
+            V.save(tmp)
+            os.replace(tmp, vp)
+        try:
+            k, n = (int(v) for v in args.shard.split("/"))
+            assert 0 <= k < n
+        except (ValueError, AssertionError):
+            sys.exit(f"--shard must be K/N with 0 <= K < N, got {args.shard}")
+        dev = DEVICE
+        if n > 1 and torch.cuda.is_available():                             # shard K -> GPU K mod #GPUs
+            dev = f"cuda:{k % torch.cuda.device_count()}"
+        tz = AudioTokenizer(ENCODEC_TAG, SSL_TAG, SSL_LAYER, str(KMEANS_PATH), dev)
         for name in args.splits:
-            tokenize_split(name, SPLITS[name], cfg, V, tz)
+            tokenize_split(name, SPLITS[name], cfg, V, tz, shard=(k, n))
     elif args.cmd == "train":
         run_train(args.stage, cfg, args.resume, args.init_from)
     else:
