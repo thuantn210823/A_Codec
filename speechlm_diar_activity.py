@@ -26,10 +26,13 @@ vibevoice_diar_train_draft_full_v3.py moved onto the SpeechLM framework of speec
           local speaker activity (8 rows); speakers linked across windows with ReDimNet2 embeddings
           + AHC (as vibevoice_diar_infer_vc_redimnet.py).
 
-Data: the token files are the SpeechLM baseline's (same TOK_ROOT layout, same index format):
-splits already tokenized by speechlm_diar_baseline.py are reused as they are, and splits tokenized
-here can be used by the baseline. The activity targets come from the manifests' supervisions
-(TOK_ROOT/<split>/segs.npz, built once). Windows were kept at tokenization only with <= 5 local
+Data: the token files are the SpeechLM baseline's (same TOK_ROOT layout, same index format): with
+OUT_ROOT = the baseline's, its tokenized splits, vocab.json and k-means are reused as they are, and
+splits tokenized here can be used by the baseline. Everything this script writes goes to
+RUN_DIR = OUT_ROOT/activity (stage checkpoints, model_avg.pt, logs), never to the baseline's
+OUT_ROOT/<stage>/; its weights are refused by this script and vice versa. The activity targets come
+from the manifests' supervisions (TOK_ROOT/<split>/segs.npz, rebuilt when the manifests or the
+windowing change; the windowing must stay the one the split was tokenized with). Windows were kept at tokenization only with <= 5 local
 speakers (the baseline's <spk1>..<spk5>); with SPK_ID_SCOPE "window" that drops ~0.5% of real windows.
 
 Not in v3 (token input instead of waveform input): no on-the-fly RIR / noise augmentation (the
@@ -445,26 +448,46 @@ def tokenize_split(name: str, spec: Dict, cfg: Dict, V: Vocab, tz: AudioTokenize
 # ============================================================
 # Activity targets: per-window speaker segments from the manifests (TOK_ROOT/<split>/segs.npz)
 # ============================================================
+def segs_meta(spec: Dict, cfg: Dict) -> Dict:
+    """What the segments of a split depend on: the manifests (path, size, mtime) and the windowing."""
+    mf = []
+    for m in spec["manifests"]:
+        st_ = os.stat(m) if os.path.exists(m) else None
+        mf.append([str(m), st_.st_size if st_ else None, int(st_.st_mtime) if st_ else None])
+    return {"version": 1, "manifests": mf, "mode": spec["mode"], "max_win": MAX_WIN,
+            "step": cfg["TRAIN_STEP"] if spec["mode"] == "train" else MAX_WIN, "min_win": cfg["MIN_WIN_SEC"]}
+
+
+def read_segs(path: Path):
+    z = np.load(path)
+    meta = json.loads(str(z["meta"])) if "meta" in z.files else None
+    return z, meta
+
+
 def build_segs(name: str, spec: Dict, cfg: Dict, force: bool = False) -> Path:
     """Speaker segments of every window of a split (same windows / ids as tokenize_split, no speaker
-    limit), keyed by window id. Built once; independent of the codec and of the tokens."""
+    limit), keyed by window id. Rebuilt when the manifests or the windowing changed (segs_meta);
+    independent of the codec and of the tokens."""
     d = Path(cfg["TOK_ROOT"]) / name
     out = d / "segs.npz"
+    meta = segs_meta(spec, cfg)
     if out.exists() and not force:
-        return out
+        if read_segs(out)[1] == meta:
+            return out
+        print(f"[{name}] manifests / windowing changed since {out} was built: rebuilding it")
     d.mkdir(parents=True, exist_ok=True)
-    step = cfg["TRAIN_STEP"] if spec["mode"] == "train" else MAX_WIN
-    ids, off, seg = [], [0], []
+    ids, off, seg, dur = [], [0], [], []
     for c in load_cuts(spec["manifests"], cfg["AUDIO_ROOT"]):
-        wins, _ = session_windows(c, MAX_WIN, step, cfg["MIN_WIN_SEC"], cfg["SPK_ID_SCOPE"], max_spk=1 << 30)
+        wins, _ = session_windows(c, MAX_WIN, meta["step"], cfg["MIN_WIN_SEC"], cfg["SPK_ID_SCOPE"], max_spk=1 << 30)
         for w in wins:
             ids.append(f"{c.id}_{w['start']:.1f}")
+            dur.append(w["dur"])
             seg += [(k, a, b) for k, a, b in w["segs"]]
             off.append(len(seg))
     tmp = d / f"segs.{os.getpid()}.tmp.npz"
     with open(tmp, "wb") as f:
-        np.savez(f, ids=np.array(ids), off=np.array(off, np.int64),
-                 seg=np.array(seg, np.float32).reshape(-1, 3))
+        np.savez(f, ids=np.array(ids), off=np.array(off, np.int64), dur=np.array(dur, np.float64),
+                 seg=np.array(seg, np.float32).reshape(-1, 3), meta=np.array(json.dumps(meta)))
     os.replace(tmp, out)
     print(f"[{name}] activity segments of {len(ids)} windows -> {out}")
     return out
@@ -504,9 +527,12 @@ class ActWindowSet(torch.utils.data.Dataset):
                 raise FileNotFoundError(f"{d}/index*.jsonl: tokenize split {name} first")
             if not (d / "segs.npz").exists():
                 raise FileNotFoundError(f"{d}/segs.npz missing: run `train` without --no_prepare")
-            z = np.load(d / "segs.npz")
+            z, meta = read_segs(d / "segs.npz")
+            if meta != segs_meta(cfg["SPLITS"][name], cfg):
+                raise RuntimeError(f"[{name}] {d}/segs.npz was built from other manifests / windowing than "
+                                   "the current SPLITS / TRAIN_STEP / MIN_WIN_SEC: run `train` without --no_prepare")
             where = {k: j for j, k in enumerate(z["ids"].tolist())}
-            zoff, missing = z["off"], 0
+            zoff, zdur, missing, moved = z["off"], z["dur"], 0, 0
             for ip, bp in pairs:                                            # one pair per tokenize shard
                 f = len(self.files)
                 self.files.append(bp)
@@ -516,11 +542,17 @@ class ActWindowSet(torch.utils.data.Dataset):
                     if j is None:
                         missing += 1
                         continue
+                    if abs(float(zdur[j]) - float(r["dur"])) > 1e-3:              # same id, other window
+                        moved += 1
+                        continue
                     fid.append(f), off.append(r["off"]), n.append(r["n"]), dur.append(r["dur"])
                     s0.append(base + zoff[j]), s1.append(base + zoff[j + 1])
-            if missing:
-                raise RuntimeError(f"[{name}] {missing} token windows have no activity in {d}/segs.npz "
-                                   "(manifests changed?): delete segs.npz to rebuild it")
+            if missing or moved:
+                raise RuntimeError(
+                    f"[{name}] {missing + moved} token windows do not match {d}/segs.npz ({missing} unknown ids, "
+                    f"{moved} with another duration): the token files were made from other manifests or "
+                    "windowing (TRAIN_STEP / MIN_WIN_SEC / MAX_WIN) than the current config. Use the settings "
+                    "the split was tokenized with, or re-tokenize it into another TOK_ROOT")
             segs.append(z["seg"])
             base += len(z["seg"])
             del where
@@ -837,13 +869,31 @@ def average_checkpoints(paths: List[str], out: Path):
 
 
 def load_weights(model: SpeechLMAct, path: str):
+    """Weights of this script's model (model_avg.pt or a Lightning checkpoint of it). Refuses the
+    SpeechLM baseline's weights and weights trained with another activity codec layout."""
     sd = torch.load(path, map_location="cpu", weights_only=False)
     if "state_dict" in sd:                                                  # a Lightning checkpoint
         sd = {k[len("model."):]: v for k, v in sd["state_dict"].items() if k.startswith("model.")}
+    heads = sorted({int(k.split(".")[1]) for k in sd if k.startswith("heads.")})
+    if not heads:
+        raise RuntimeError(f"{path} has no activity heads: not a speechlm_diar_activity.py model "
+                           "(a speechlm_diar_baseline.py checkpoint?)")
+    k_out = sd[f"heads.0.{'weight' if 'heads.0.weight' in sd else '3.weight'}"].shape[0]
+    if len(heads) != model.n_q or k_out != model.K or sd["emb.weight"].shape[0] != model.emb.weight.shape[0]:
+        raise RuntimeError(f"{path} was trained with {len(heads)} codebooks x {k_out} codes "
+                           f"(vocabulary {sd['emb.weight'].shape[0]}); the config has N_Q={model.n_q}, "
+                           f"CODEBOOK_SIZE={model.K} (vocabulary {model.emb.weight.shape[0]})")
     missing, unexpected = model.load_state_dict({k: v.float() for k, v in sd.items()}, strict=False)
     missing = [k for k in missing if "embed_tokens" not in k]
     if missing or unexpected:
-        raise RuntimeError(f"weights {path}: missing {missing[:5]}, unexpected {unexpected[:5]}")
+        raise RuntimeError(f"weights {path}: missing {missing[:5]}, unexpected {unexpected[:5]} "
+                           "(HEAD_HIDDEN / HF_MODEL as in training?)")
+    info = Path(path).with_suffix(".json")                                # model_avg.json next to model_avg.pt
+    if info.exists():
+        trained = json.load(open(info)).get("codec_ckpt")
+        if trained and Path(trained).name != Path(str(CODEC_CKPT)).name:
+            print(f"WARNING: {path} was trained on the codes of {trained}, CODEC_CKPT is {CODEC_CKPT}: "
+                  "the codes only mean the same with the same codec")
 
 
 @torch.no_grad()
@@ -1518,7 +1568,7 @@ def run_train(stage: str, cfg: Dict, resume: bool, init_from: Optional[str]):
     codec = load_codec(cfg["CODEC_CKPT"], max_speakers=cfg["MAX_SPEAKERS"], latent_dim=cfg["LATENT_DIM"],
                        n_q=cfg["N_Q"], codebook_size=cfg["CODEBOOK_SIZE"], n_down=cfg["N_DOWN"])
     stride = codec.stride
-    stage_dir = Path(cfg["OUT_ROOT"]) / stage
+    stage_dir = Path(cfg["RUN_DIR"]) / stage
     train_set = ActWindowSet(st["train"], cfg, V, train=True)
     dev_set = ActWindowSet(st["dev"], cfg, V, train=False)
     print(f"[{stage}] train windows {len(train_set)} | dev windows {len(dev_set)} | activity {MAX_SPEAKERS} rows, "
@@ -1737,7 +1787,7 @@ def run_train(stage: str, cfg: Dict, resume: bool, init_from: Optional[str]):
                         accumulate_grad_batches=cfg["ACCUM"], gradient_clip_val=cfg["GRAD_CLIP"],
                         val_check_interval=1.0 if cfg["QUICK"] else st.get("val_check_interval", 1.0),
                         num_sanity_val_steps=0, log_every_n_steps=20, callbacks=callbacks,
-                        logger=TensorBoardLogger(str(Path(cfg["OUT_ROOT"]) / "log"), name="speechlm_diar_act",
+                        logger=TensorBoardLogger(str(Path(cfg["RUN_DIR"]) / "log"), name="speechlm_diar_act",
                                                  version=stage),
                         limit_train_batches=cfg["QUICK"] or None, limit_val_batches=cfg["QUICK"] or None)
     last = ckpt_dir / "last.ckpt"
@@ -1747,7 +1797,9 @@ def run_train(stage: str, cfg: Dict, resume: bool, init_from: Optional[str]):
         print(f"[{stage}] best checkpoints (vder_pit): " + ", ".join(Path(p).name for p in paths))
         if paths:
             average_checkpoints(paths, stage_dir / "model_avg.pt")
-            json.dump({"hf_model": cfg["HF_MODEL"], "vocab": V.meta(), "codec_ckpt": str(cfg["CODEC_CKPT"]),
+            json.dump({"model": "speechlm-activity", "hf_model": cfg["HF_MODEL"], "vocab": V.meta(),
+                       "codec_ckpt": str(cfg["CODEC_CKPT"]), "codec": {k: cfg[k] for k in (
+                           "MAX_SPEAKERS", "LATENT_DIM", "N_Q", "CODEBOOK_SIZE", "N_DOWN")},
                        "head_hidden": cfg["HEAD_HIDDEN"], "checkpoints": paths},
                       open(stage_dir / "model_avg.json", "w"), indent=1)
 
@@ -1755,9 +1807,12 @@ def run_train(stage: str, cfg: Dict, resume: bool, init_from: Optional[str]):
 # ============================================================
 # Config
 # ============================================================
-OUT_ROOT = Path("/kaggle/working/speechlm_diar_act")             # checkpoints / logs of this approach
-# Token files: point to the SpeechLM baseline's TOK_ROOT to reuse its tokenized splits (same format)
-TOK_ROOT = Path("/kaggle/working/speechlm_diar") / "tok"
+# OUT_ROOT can be the SpeechLM baseline's: TOK_ROOT (token files, vocab.json, k-means) is then shared
+# and reused, while everything this script writes (stage checkpoints, model_avg.pt, logs) goes to
+# RUN_DIR, so the baseline's OUT_ROOT/<stage>/ folders are never touched.
+OUT_ROOT = Path("/kaggle/working/speechlm_diar")                 # same as speechlm_diar_baseline.py
+TOK_ROOT = OUT_ROOT / "tok"                                      # shared with the baseline (same format)
+RUN_DIR = OUT_ROOT / "activity"                                  # this approach: <stage>/checkpoints, model_avg.pt, log/
 AUDIO_ROOT = None                               # prefix for recording paths in the manifests (None = as-is)
 MONO = "ch0"                                    # channel 0 (AMI: give the IHM-Mix / SDM manifests you train on)
 DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -1830,7 +1885,7 @@ STAGES = {
                 ss_max=0.3, ss_start=0.2, ss_end=0.8, ss_passes=1, ss_temperature=0.0),
     # 2. real meetings from the sim model (stronger scheduled sampling from the start, as v3 stage 3)
     "adapt": dict(train=REAL_TRAIN, dev=REAL_DEV, epochs=3, lr=2e-4, val_check_interval=0.5,
-                  init_from=str(OUT_ROOT / "sim" / "model_avg.pt"),
+                  init_from=str(RUN_DIR / "sim" / "model_avg.pt"),
                   ss_max=0.5, ss_start=0.0, ss_end=0.5, ss_passes=2, ss_temperature=0.0),
     # alternative: real data only, from the pretrained LM
     "direct": dict(train=REAL_TRAIN, dev=REAL_DEV, epochs=10, lr=3e-4, val_check_interval=0.5,
@@ -1838,7 +1893,7 @@ STAGES = {
 }
 
 # Inference
-WEIGHTS = OUT_ROOT / "adapt" / "model_avg.pt"
+WEIGHTS = RUN_DIR / "adapt" / "model_avg.pt"
 SEG_DURATION, SEG_STEP = MAX_WIN, 15.0          # local windows of 30 s every 15 s (the model's window length)
 REDIMNET_DIR = "/mnt/d/Research_Projects/LastDiar/code/redimnet2"
 REDIMNET_CKPT = "/mnt/d/Research_Projects/LastDiar/cascade/cache/redimnet2/b6-vb2-vox2-cnc2-lm"
