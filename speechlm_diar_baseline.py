@@ -35,11 +35,15 @@ Not specified in the paper (choices made here, all in the config block): SSL mod
 k-means size, label tokens for SAD/OD tuples, empty-block encoding, scheduler after warm-up
 (ESPnet warmuplr), batch size, time-mask sizes, loss weights (1.0), median-filter grid.
 
-Usage (one step per launch; settings are constants in the config block)
+Usage (settings are constants in the config block)
+    python speechlm_diar_baseline.py train    --stage sim                 # then --stage adapt (or: --stage direct)
+        `train` first prepares whatever is missing: k-means (KMEANS_SPLITS, default the stage's train
+        splits), vocab.json, tokens of the stage's train AND dev splits (one process per GPU,
+        resumable), then trains. --prepare_only stops after the data; --no_prepare skips the check.
+    optional, the preparation steps on their own:
     python speechlm_diar_baseline.py kmeans   --splits ami_train          # fit SSL (WavLM) k-means
     python speechlm_diar_baseline.py tokenize --splits sim_train sim_dev ami_train ami_dev ...
         (N GPUs: run N processes with --shard 0/N .. --shard N-1/N, same --splits)
-    python speechlm_diar_baseline.py train    --stage sim                 # then --stage adapt
     python speechlm_diar_baseline.py infer    --manifest ami_test.jsonl --out_dir out_ami/
     python speechlm_diar_baseline.py infer    meeting.wav --out_dir out/ --linking raw
 
@@ -1172,6 +1176,78 @@ def manifest_items(paths: List[str], audio_root: Optional[str], mono: str = "ch0
     return items
 
 # ============================================================
+# Data preparation (k-means, vocab, tokens): run by `train` for whatever is missing
+# ============================================================
+class LazyTokenizer:
+    """AudioTokenizer that loads EnCodec / WavLM only when a window has to be encoded
+    (splits that are already tokenized cost no model loading)."""
+
+    def __init__(self, cfg: Dict, device: str):
+        self.cfg, self.device, self._tz = cfg, device, None
+
+    def batch(self, wavs):
+        if self._tz is None:
+            c = self.cfg
+            self._tz = AudioTokenizer(c["ENCODEC_TAG"], c["SSL_TAG"], c["SSL_LAYER"], str(c["KMEANS_PATH"]), self.device)
+        return self._tz.batch(wavs)
+
+
+def ensure_vocab(cfg: Dict) -> Vocab:
+    vp = Path(cfg["TOK_ROOT"]) / "vocab.json"
+    V = Vocab(cfg["N_SSL"], tuple(cfg["TASK_CHAIN"]))
+    if vp.exists():
+        old = Vocab.load(vp)
+        if (old.n_ssl, old.chain) != (V.n_ssl, V.chain):
+            sys.exit(f"{vp} was built with n_ssl={old.n_ssl}, chain={old.chain}: use another TOK_ROOT")
+        return old
+    vp.parent.mkdir(parents=True, exist_ok=True)
+    tmp = vp.with_name(f"vocab.json.{os.getpid()}")                        # atomic: shards may start together
+    V.save(tmp)
+    os.replace(tmp, vp)
+    return V
+
+
+def _tokenize_worker(k: int, n: int, names: List[str], cfg: Dict):
+    """One tokenize shard (sessions k, k+n, ...) on GPU k mod #GPUs."""
+    dev = f"cuda:{k % torch.cuda.device_count()}" if torch.cuda.is_available() else "cpu"
+    V = Vocab.load(Path(cfg["TOK_ROOT"]) / "vocab.json")
+    tz = LazyTokenizer(cfg, dev)
+    for name in names:
+        tokenize_split(name, cfg["SPLITS"][name], cfg, V, tz, shard=(k, n))
+
+
+def prepare_data(names: List[str], kmeans_names: List[str], cfg: Dict):
+    """k-means (if missing) -> vocab.json -> tokens of every split in `names`. Resumable: finished
+    sessions are skipped, so this is cheap when everything is already there. Tokenizes on
+    TOK_PROCS processes (0 = one per GPU)."""
+    unknown = [n for n in names + kmeans_names if n not in cfg["SPLITS"]]
+    if unknown:
+        sys.exit(f"not in SPLITS: {', '.join(unknown)}")
+    if not Path(cfg["KMEANS_PATH"]).exists():
+        print(f"[prepare] k-means missing -> fitting on {', '.join(kmeans_names)}")
+        fit_kmeans(cfg["SPLITS"], kmeans_names, cfg)
+        torch.cuda.empty_cache()
+    ensure_vocab(cfg)
+    n = cfg["TOK_PROCS"] or max(1, torch.cuda.device_count())
+    print(f"[prepare] tokenizing {', '.join(names)} ({n} process{'es' if n > 1 else ''}; finished sessions skipped)")
+    if n == 1:
+        _tokenize_worker(0, 1, names, cfg)
+    else:
+        import multiprocessing as mp
+        ctx = mp.get_context("spawn")                                       # CUDA-safe
+        procs = [ctx.Process(target=_tokenize_worker, args=(k, n, names, cfg)) for k in range(n)]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join()
+        bad = [k for k, p in enumerate(procs) if p.exitcode != 0]
+        if bad:
+            sys.exit(f"[prepare] tokenize shard(s) {bad} failed (see their errors above); rerun to resume")
+    torch.cuda.empty_cache()
+    print("[prepare] data ready")
+
+
+# ============================================================
 # Training (one stage per launch)
 # ============================================================
 def run_train(stage: str, cfg: Dict, resume: bool, init_from: Optional[str]):
@@ -1303,6 +1379,8 @@ N_SSL = 1000                                    # k-means clusters
 KMEANS_PATH = TOK_ROOT / f"{Path(SSL_TAG).name}_l{SSL_LAYER}_k{N_SSL}.npy"
 KMEANS_HOURS = 20.0                             # audio used to fit the k-means
 TOK_BATCH = 16                                  # 30 s windows per EnCodec / WavLM forward in `tokenize` (lower if OOM)
+TOK_PROCS = 0                                   # tokenize processes run by `train` (0 = one per GPU)
+KMEANS_SPLITS = None                            # splits `train` fits a missing k-means on (None = the stage's train splits)
 
 # Model (paper: 1.7B decoder-only Transformer, delay head, full fine-tuning)
 # HuggingFaceTB/SmolLM2-1.7B: 8k-position context (SmolLM v1 has 2k; one 30 s window is ~2.3k positions).
@@ -1593,8 +1671,11 @@ if __name__ == "__main__":
     p.add_argument("--splits", nargs="+", required=True, help=f"names from SPLITS: {', '.join(SPLITS)}")
     p.add_argument("--shard", default="0/1", help="K/N: this process does sessions K, K+N, ... on GPU K "
                    "(run N processes, K = 0..N-1; always the same N for one split)")
-    p = sub.add_parser("train", help="train one stage (STAGES)")
+    p = sub.add_parser("train", help="prepare whatever is missing (k-means, tokens of the stage's train + dev "
+                       "splits), then train one stage (STAGES)")
     p.add_argument("--stage", required=True, choices=sorted(STAGES))
+    p.add_argument("--no_prepare", action="store_true", help="skip the data check / preparation")
+    p.add_argument("--prepare_only", action="store_true", help="prepare the stage's data, do not train")
     p.add_argument("--resume", action="store_true", help="continue from <stage>/checkpoints/last.ckpt")
     p.add_argument("--init_from", default=None, help="override the stage's init weights")
     p = sub.add_parser("infer", help="diarize audio files / directories / lhotse manifests, DER if references")
@@ -1616,7 +1697,11 @@ if __name__ == "__main__":
     args = ap.parse_args()
     cfg = config()
 
-    check_model_dirs({"kmeans": ["ENCODEC_TAG", "SSL_TAG"], "tokenize": ["ENCODEC_TAG", "SSL_TAG"], "train": ["HF_MODEL"],
+    # DDP ranks > 0 re-run this script (Lightning launcher): only the first process prepares data
+    rank0 = int(os.environ.get("LOCAL_RANK", 0)) == 0 and int(os.environ.get("NODE_RANK", 0)) == 0
+    prep = args.cmd == "train" and not args.no_prepare and rank0
+    check_model_dirs({"kmeans": ["ENCODEC_TAG", "SSL_TAG"], "tokenize": ["ENCODEC_TAG", "SSL_TAG"],
+                      "train": ["ENCODEC_TAG", "SSL_TAG", "HF_MODEL"] if prep else ["HF_MODEL"],
                       "infer": ["ENCODEC_TAG", "SSL_TAG", "HF_MODEL"]}[args.cmd])
     if args.cmd == "kmeans":
         fit_kmeans(SPLITS, args.splits, cfg)
@@ -1624,16 +1709,7 @@ if __name__ == "__main__":
         Path(TOK_ROOT).mkdir(parents=True, exist_ok=True)
         if not Path(KMEANS_PATH).exists():
             sys.exit(f"{KMEANS_PATH} missing: run `kmeans --splits <train split>` first")
-        vp = Path(TOK_ROOT) / "vocab.json"
-        V = Vocab(N_SSL, TASK_CHAIN)
-        if vp.exists():
-            old = Vocab.load(vp)
-            if (old.n_ssl, old.chain) != (V.n_ssl, V.chain):
-                sys.exit(f"{vp} was built with n_ssl={old.n_ssl}, chain={old.chain}: use another TOK_ROOT")
-        else:                                                               # atomic: shards may start together
-            tmp = vp.with_name(f"vocab.json.{os.getpid()}")
-            V.save(tmp)
-            os.replace(tmp, vp)
+        V = ensure_vocab(cfg)
         try:
             k, n = (int(v) for v in args.shard.split("/"))
             assert 0 <= k < n
@@ -1646,7 +1722,11 @@ if __name__ == "__main__":
         for name in args.splits:
             tokenize_split(name, SPLITS[name], cfg, V, tz, shard=(k, n))
     elif args.cmd == "train":
-        run_train(args.stage, cfg, args.resume, args.init_from)
+        st = STAGES[args.stage]
+        if prep:
+            prepare_data(list(dict.fromkeys(st["train"] + st["dev"])), list(KMEANS_SPLITS or st["train"]), cfg)
+        if not args.prepare_only:
+            run_train(args.stage, cfg, args.resume, args.init_from)
     else:
         if not args.audio and not args.manifest:
             ap.error("give audio files / directories and/or --manifest")
