@@ -1911,7 +1911,11 @@ EVAL_COLLARS = (0.0, 0.25)
 
 
 def config() -> Dict:
-    return {k: v for k, v in globals().items() if k.isupper()}
+    """UPPERCASE settings only (not modules such as F, or functions): cfg is pickled for the
+    tokenize processes."""
+    import types
+    return {k: v for k, v in globals().items()
+            if k.isupper() and not isinstance(v, types.ModuleType) and not callable(v)}
 
 
 def check_model_dirs(names: List[str]):
